@@ -28,6 +28,10 @@ assert.equal(compareVersions('1.2.0', '1.2'), 0);
 assert.equal(compareVersions('1.0.0', '2.0.0'), -1);
 assert.equal(readPreferences({ autoShow: false, seenVersion: '1.2.3' }).autoShow, false);
 assert.equal(readPreferences({ seenVersion: '<bad>' }).seenVersion, '');
+// Fork versions (lukaschan): -fork.N sorts after its upstream base and is a valid saved seen version.
+assert.equal(compareVersions('0.32.14-fork.1', '0.32.14'), 1);
+assert.equal(compareVersions('0.32.14-fork.2', '0.32.14-fork.1'), 1);
+assert.equal(readPreferences({ seenVersion: '0.32.14-fork.1' }).seenVersion, '0.32.14-fork.1');
 const entries = [{ version: '1.0.2', items: ['introduced'] }, { version: '1.0.1', items: ['revisit'] }, { version: '2.0.0', items: ['control'] }];
 assert.equal(unseenEntries(entries, '1.0.0', '1.0.2').length, 2);
 assert.equal(unseenEntries(entries, '1.0.2', '1.0.2').length, 0);
@@ -76,7 +80,8 @@ notices.length = 0;
 failWrite = true; new UpdateNotes(plugin('failure'), entries); await settle(); await tick(); assert.equal(notices.length, 1); assert.equal(files.has(metadata('failure')), false); dialogs[0].close(); await tick();
 assert.equal(writes.every(p => p.endsWith('/update-notes.json')), true);
 const manifest = JSON.parse(readFileSync('manifest.json'));
-const release = readFileSync(`${dir}/update-notes-release.ts`, 'utf8'); assert.ok(release.includes(`version: '${manifest.version}'`));
+// Fork versions carry a -fork.N suffix; the bundled entries track the upstream base version.
+const release = readFileSync(`${dir}/update-notes-release.ts`, 'utf8'); assert.ok(release.includes(`version: '${manifest.version.replace(/-fork\.\d+$/, '')}'`));
 const translations = await build({ entryPoints: [`${dir}/update-notes-i18n.ts`], bundle: true, write: false, format: 'cjs', external: ['obsidian'] });
 const translated = { module: { exports: {} }, require: context.require }; vm.runInNewContext(translations.outputFiles[0].text, translated);
 for (const locale of translated.module.exports.UPDATE_LOCALES) for (const key of ['title', 'view', 'done', 'automatic', 'saveError', 'introduced', 'revisit', 'control', 'fallback']) assert.ok(translated.module.exports.updateText(locale, key));

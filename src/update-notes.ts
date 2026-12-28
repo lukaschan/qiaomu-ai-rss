@@ -9,7 +9,10 @@ interface Queue { jobs: Job[]; active: string | null; timer: number | null; pump
 const queueKey = Symbol.for('qiaomu.update-notes.queue.v1');
 
 export function compareVersions(a: string, b: string): number {
-  const left = a.split('.').map(Number), right = b.split('.').map(Number);
+  // Fork change (lukaschan): parse leading digits per segment so fork
+  // versions like 0.32.14-fork.1 compare after their upstream base.
+  const parse = (value: string) => value.split('.').map(part => parseInt(part, 10) || 0);
+  const left = parse(a), right = parse(b);
   for (let i = 0; i < Math.max(left.length, right.length); i++) {
     const diff = (left[i] || 0) - (right[i] || 0);
     if (diff) return Math.sign(diff);
@@ -18,7 +21,9 @@ export function compareVersions(a: string, b: string): number {
 }
 export function readPreferences(raw: unknown): Preferences {
   const value = raw && typeof raw === 'object' ? raw as Partial<Preferences> : {};
-  return { seenVersion: typeof value.seenVersion === 'string' && /^\d+\.\d+\.\d+$/.test(value.seenVersion) ? value.seenVersion : '', autoShow: value.autoShow !== false };
+  // Fork change (lukaschan): accept the -fork.N suffix, otherwise the saved
+  // seen version is discarded and the notes dialog reappears every launch.
+  return { seenVersion: typeof value.seenVersion === 'string' && /^\d+\.\d+\.\d+(?:-fork\.\d+)?$/.test(value.seenVersion) ? value.seenVersion : '', autoShow: value.autoShow !== false };
 }
 export function unseenEntries(entries: UpdateEntry[], seen: string, current: string): UpdateEntry[] {
   return entries.filter(entry => compareVersions(entry.version, current) <= 0 && (!seen || compareVersions(entry.version, seen) > 0))
