@@ -13,7 +13,7 @@ export type ReadingTheme = z.infer<typeof readingThemeSchema>;
 export const readingFontSchema = z.enum(['serif', 'sans', 'sourceHanSerif', 'sourceHanSans', 'wenkai', 'zhenkai', 'fangsong', 'custom']);
 export type ReadingFont = z.infer<typeof readingFontSchema>;
 const optionalText = z.string().nullish();
-export const rewriteSchema = z.object({ title: optionalText, body: z.string() });
+export const rewriteSchema = z.object({ title: optionalText, body: z.string(), bodyHtml: optionalText });
 export const translationSchema = z.object({
   titleZh: optionalText, summaryZh: optionalText,
   content: z.array(z.object({ source: optionalText, target: optionalText, sourceHtml: optionalText, targetHtml: optionalText })).nullish(),
@@ -29,6 +29,11 @@ export const entrySchema = z.object({
   rewrite: rewriteSchema.nullish(),
 });
 export type Entry = z.infer<typeof entrySchema>;
+export const localDeletionSchema = z.object({
+  scope: z.string(), keys: z.array(z.string()), deletedAt: z.number(),
+  entry: entrySchema.pick({ id: true, sourceId: true, origin: true, title: true, titleZh: true, sourceName: true, link: true, podcastSlug: true, episodeSlug: true, publishedTs: true }),
+});
+export type LocalDeletion = z.infer<typeof localDeletionSchema>;
 export const sourceSchema = z.object({ id: z.string(), name: z.string(), category: optionalText, siteUrl: optionalText, enabled: z.boolean().optional() });
 export type Source = z.infer<typeof sourceSchema>;
 export function podcastDefaultMode(entry: Entry, sources: Source[], followedPodcasts: string[]): Mode | null {
@@ -53,12 +58,14 @@ export const channelStateSchema = z.object({
   articlePending: z.boolean(),
 });
 export type ChannelState = z.infer<typeof channelStateSchema>;
-export const collectionJobSchema = z.object({ id: z.string(), url: z.string(), baseUrl: z.string(), status: z.enum(['queued', 'running', 'complete', 'failed']).default('queued'), title: z.string().default(''), originalTitle: z.string().optional(), entryId: z.string().optional(), notified: z.boolean().default(false), createdAt: z.number() });
+export const collectionJobSchema = z.object({ id: z.string(), url: z.string(), baseUrl: z.string(), status: z.enum(['queued', 'running', 'complete', 'failed']).default('queued'), title: z.string().default(''), originalTitle: z.string().optional(), stage: z.enum(['queued', 'fetch', 'translation', 'rewrite', 'complete']).optional(), failure: z.enum(['timeout', 'quota', 'credentials', 'incomplete', 'network', 'structure', 'unknown']).optional(), entryId: z.string().optional(), notified: z.boolean().default(false), createdAt: z.number() });
 export type CollectionJob = z.infer<typeof collectionJobSchema>;
+export const DEFAULT_EXCERPT_TEMPLATE = '> {{content}}\n>\n> ↳ {{section_link}} · [原文 ↗](<{{url}}>)';
 export const stateSchema = z.object({
   libraryVersion: z.number().int().min(0).max(1).default(0),
   subscriptionGroups: z.array(z.object({ id: z.string(), name: z.string(), order: z.number() })).default([]),
   sourceMeta: z.record(z.string(), z.object({ groupId: z.string(), name: z.string().default(''), order: z.number().default(0) })).default({}),
+  personalArticles: z.record(z.string(), z.object({ baseUrl: z.string(), groupId: z.string(), bundle: bundleSchema })).default({}),
   collapsedGroups: z.array(z.string()).default([]),
   speechProgress: z.record(z.string(), z.object({ fingerprint: z.string(), offset: z.number().int().nonnegative(), ended: z.boolean(), at: z.number() })).catch({}).default({}),
   settings: z.object({
@@ -72,14 +79,18 @@ export const stateSchema = z.object({
     fontSize: z.number().int().min(14).max(32).default(19), customFont: z.string().max(200).catch('').default(''), fontFamily: readingFontSchema.default('fangsong'),
     lineHeight: z.number().min(1.5).max(2.4).default(1.9), lineWidth: z.union([z.literal(28), z.literal(36), z.literal(44)]).default(36),
     selectionPopup: z.boolean().default(true), markdownFolders: z.array(z.string()).default([]), followedPodcasts: z.array(z.string()).default([]), podcastNames: z.record(z.string(), z.string()).default({}),
+    excerptTemplate: z.string().max(4000).default(DEFAULT_EXCERPT_TEMPLATE),
     pickedSourceIds: z.array(z.string().max(120)).max(300).nullable().default(null),
+    // Default-catalog sources the reader has already seen while using a custom selection; anything outside it is new and gets picked.
+    knownSourceIds: z.array(z.string().max(120)).max(600).nullable().default(null),
     lastSource: z.string().max(300).default(''), articleFolder: z.string().default('Qiaomu RSS/文章'), pdfDirectory: z.string().default(''),
   }).default({ speechSetupPending: false, speechHighlight: DEFAULT_HIGHLIGHT, tts: { provider: 'edge', profiles: {}, rate: 1, welcomed: false }, labCollection: false, labInviteVerified: false, labInviteCode: '', baseUrl: 'https://rss.qiaomu.ai', folder: 'Qiaomu RSS', articleFolder: 'Qiaomu RSS/文章', pdfDirectory: '', defaultMode: 'rewrite', remoteImages: true, listWidth: 300,
-    readingTheme: 'auto', fontSize: 19, fontFamily: 'fangsong', customFont: '', lineHeight: 1.9, lineWidth: 36, lastSource: '', selectionPopup: true, markdownFolders: [], followedPodcasts: [], podcastNames: {}, pickedSourceIds: null }),
+    readingTheme: 'auto', fontSize: 19, fontFamily: 'fangsong', customFont: '', lineHeight: 1.9, lineWidth: 36, lastSource: '', selectionPopup: true, markdownFolders: [], followedPodcasts: [], podcastNames: {}, excerptTemplate: DEFAULT_EXCERPT_TEMPLATE, pickedSourceIds: null, knownSourceIds: null }),
   collectionIdentity: z.object({ id: z.string(), key: z.string() }).nullable().default(null),
   collectionAdminSession: z.object({ token: z.string(), expiresAt: z.number(), name: z.string(), baseUrl: z.string() }).nullable().default(null),
   collectionJobs: z.array(collectionJobSchema).default([]),
   deletedEntries: z.record(z.string(), z.array(z.string())).default({}),
+  localDeletedEntries: z.array(localDeletionSchema).default([]),
   readIds: z.array(z.string()).default([]), favorites: z.record(z.string(), bundleSchema).default({}),
   readLater: z.array(z.string()).default([]), readAt: z.record(z.string(), z.number()).catch({}).default({}),
   entries: z.array(entrySchema).default([]), sources: z.array(sourceSchema).default([]),
@@ -120,20 +131,22 @@ export function titleOf(entry: Entry): string { return entry.titleZh?.trim() || 
 // In-memory entries always carry content; split/attach convert only at the storage boundary.
 export function splitContentCache(state: State, collectBodies = true): { slim: State; cache: Record<string, string> } {
   const cache: Record<string, string> = {};
-  const strip = (entry: Entry): Entry => {
-    if (entry.content) { if (collectBodies) cache[entry.id] = entry.content; return { ...entry, content: undefined }; }
+  const priorities = new Map<string, number>();
+  const strip = (entry: Entry, priority = 0): Entry => {
+    if (entry.content) { if (collectBodies && priority >= (priorities.get(entry.id) ?? -1)) { cache[entry.id] = entry.content; priorities.set(entry.id, priority); } return { ...entry, content: undefined }; }
     return entry;
   };
   const mapBundles = (record: Record<string, Bundle>): Record<string, Bundle> =>
-    Object.fromEntries(Object.entries(record).map(([key, bundle]) => [key, { ...bundle, entry: strip(bundle.entry) }]));
+    Object.fromEntries(Object.entries(record).map(([key, bundle]) => [key, { ...bundle, entry: strip(bundle.entry, bundle.fetchedAt) }]));
   return {
     slim: {
       ...state,
-      subscriptions: state.subscriptions.map(feed => ({ ...feed, entries: feed.entries.map(strip) })),
+      subscriptions: state.subscriptions.map(feed => ({ ...feed, entries: feed.entries.map(entry => strip(entry)) })),
       channelStates: Object.fromEntries(Object.entries(state.channelStates).map(([key, cs]) => [key, {
-        ...cs, entries: cs.entries.map(strip), bundle: cs.bundle ? { ...cs.bundle, entry: strip(cs.bundle.entry) } : cs.bundle,
+        ...cs, entries: cs.entries.map(entry => strip(entry)), bundle: cs.bundle ? { ...cs.bundle, entry: strip(cs.bundle.entry) } : cs.bundle,
       }])),
-      entries: state.entries.map(strip),
+      entries: state.entries.map(entry => strip(entry)),
+      personalArticles: Object.fromEntries(Object.entries(state.personalArticles).map(([key, item]) => [key, { ...item, bundle: { ...item.bundle, entry: strip(item.bundle.entry) } }])),
       cache: mapBundles(state.cache), favorites: mapBundles(state.favorites), savedArticles: mapBundles(state.savedArticles),
     },
     cache,
@@ -144,6 +157,7 @@ export function attachContentCache(state: State, cache: Record<string, string>):
   for (const feed of state.subscriptions) for (const entry of feed.entries) attach(entry);
   for (const cs of Object.values(state.channelStates)) { for (const entry of cs.entries) attach(entry); if (cs.bundle) attach(cs.bundle.entry); }
   for (const entry of state.entries) attach(entry);
+  for (const item of Object.values(state.personalArticles)) attach(item.bundle.entry);
   for (const bundle of Object.values(state.cache)) attach(bundle.entry);
   for (const bundle of Object.values(state.favorites)) attach(bundle.entry);
   for (const bundle of Object.values(state.savedArticles)) attach(bundle.entry);
@@ -189,8 +203,14 @@ export function renameArticleNotes(notes: Record<string, string>, oldPath: strin
   return changed;
 }
 export function withServiceOrigin(state: State, baseUrl: string): State {
-  return initialState({ deletedEntries: state.deletedEntries, collectionIdentity: state.collectionIdentity, collectionJobs: state.collectionJobs, savedArticles: state.savedArticles, articleNotes: state.articleNotes, settings: { ...state.settings, baseUrl: serviceUrl(baseUrl) }, subscriptions: state.subscriptions,
+  return initialState({ deletedEntries: state.deletedEntries, localDeletedEntries: state.localDeletedEntries, collectionIdentity: state.collectionIdentity, collectionJobs: state.collectionJobs, savedArticles: state.savedArticles, articleNotes: state.articleNotes, settings: { ...state.settings, baseUrl: serviceUrl(baseUrl) }, subscriptions: state.subscriptions,
     favorites: Object.fromEntries(Object.entries(state.favorites).filter(([, bundle]) => bundle.entry.origin === 'local' || bundle.entry.origin === 'vault')),
     cache: Object.fromEntries(Object.entries(state.cache).filter(([, bundle]) => bundle.entry.origin === 'local' || bundle.entry.origin === 'vault')),
     readIds: state.readIds.filter(id => id.startsWith('local-') || id.startsWith('vault:')) });
+}
+
+export function originalTitleOf(entry: Entry): string {
+  const title = entry.title.trim();
+  const translated = entry.titleZh?.trim() || '';
+  return translated && /[\u3400-\u9fff]/.test(translated) && translated !== title ? title : '';
 }

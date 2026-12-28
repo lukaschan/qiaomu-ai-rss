@@ -22,11 +22,11 @@ const entry = { id: 'readable', sourceId: 'simonwillison', title: 'Readable', co
 function fixture() {
   const state = initialState({ sources: [{ id: 'simonwillison', name: 'Simon' }], cache: { [entry.id]: { entry, rewrite: null, translation: null, fetchedAt: 1 } } });
   const api = { sources: vi.fn(async () => ({ sources: state.sources })), entries: vi.fn(async () => ({ entries: [entry], hasMore: false })), article: vi.fn() };
-  const plugin = { state, api: () => api, persist: vi.fn(async () => {}), syncDeletedArticles: vi.fn(async () => {}), articleDeleted: () => false, isLater: () => false, remember: vi.fn() };
+  const plugin = { state, api: () => api, persist: vi.fn(async () => {}), syncDeletedArticles: vi.fn(async () => {}), articleDeleted: () => false, articleHidden: () => false, localArticleDeleted: () => false, isLater: () => false, remember: vi.fn() };
   const view = Object.assign(Object.create(ReaderView.prototype), {
     plugin, closed: false, source: 'simonwillison', listVersion: 0, articleVersion: 0, entries: [entry], loading: false,
     status: element(), reader: element(), contentEl: element(), refreshButton: element('button'),
-    renderChannel: vi.fn(), renderFilters: vi.fn(), renderList: vi.fn(), renderReader: vi.fn(), expandWindowTo: vi.fn(), stopRestoring: vi.fn(),
+    syncVisibleTitles: vi.fn(), renderChannel: vi.fn(), renderFilters: vi.fn(), renderList: vi.fn(), renderReader: vi.fn(), expandWindowTo: vi.fn(), stopRestoring: vi.fn(),
   });
   return { view, api, plugin };
 }
@@ -94,4 +94,71 @@ describe('loading feedback and cached reading', () => {
     expect(view.mode).toBe('original');
     expect(api.article).toHaveBeenCalledTimes(2);
   });
+});
+
+it('updates translated headings as refresh results arrive without a second refresh', async () => {
+  const { view, api, plugin } = fixture();
+  const original={id:'translated-later',sourceId:'hackernews',title:'New English headline'};
+  view.entries=[original];view.source='hackernews';view.visibleEntries=()=>view.entries;
+  // Exercise the real sync method even though the unrelated loading fixture stubs it.
+  const sync=ReaderView.prototype as unknown as {syncVisibleTitles:(this:unknown,version:number)=>Promise<void>};
+  const transport=api as unknown as {refreshTitles:ReturnType<typeof vi.fn>};
+  let finish!: (value:unknown)=>void;
+  transport.refreshTitles=vi.fn(()=>new Promise(resolve=>finish=resolve));
+  const task=sync.syncVisibleTitles.call(view,view.listVersion);
+  expect(view.entries[0].titleZh).toBeUndefined();
+  finish({titles:[{id:original.id,title:original.title,titleZh:'新英文标题的中文翻译'}],pending:false});
+  await task;
+  expect(view.entries[0].titleZh).toBe('新英文标题的中文翻译');
+  expect(view.renderList).toHaveBeenCalled();expect(plugin.persist).toHaveBeenCalled();
+});
+
+it('refresh updates the current article as well as the list, preserving its selected mode and scroll checkpoint', async () => {
+  const { view, plugin } = fixture();
+  view.bundle = plugin.state.cache[entry.id]; view.mode = 'original';
+  const checkpoint = { readerTop: 340, listTop: 80, mode: 'original' };
+  view.saveChannel = vi.fn(() => { plugin.state.channelStates[view.channelKey()] = checkpoint; });
+  view.openArticle = vi.fn(async () => {});
+  await view.refreshCurrent();
+  expect(view.openArticle).toHaveBeenCalledWith(entry, checkpoint, 'original');
+});
+it('reopens a local article using the refreshed subscription body instead of its displayed snapshot', async () => {
+  const { view } = fixture();
+  const opened = { ...entry, origin: 'local', content: '<p>Old body</p>' };
+  const refreshed = { ...opened, content: '<p>Updated body</p>' };
+  view.bundle = { entry: opened, rewrite: null, translation: null, fetchedAt: 1 };
+  view.mode = 'original'; view.saveChannel = vi.fn(); view.openArticle = vi.fn(async () => {});
+  view.loadEntries = vi.fn(async () => { view.entries = [refreshed]; });
+  await view.refreshCurrent();
+  expect(view.openArticle).toHaveBeenCalledWith(refreshed, undefined, 'original');
+});
+
+it('a slow refresh cannot reopen the previous article after the user navigates', async () => {
+  const { view, api, plugin } = fixture();
+  view.bundle = plugin.state.cache[entry.id];
+  let finish!: (value: unknown) => void;
+  api.entries.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  view.openArticle = vi.fn(async () => {});
+  const refresh = view.refreshCurrent();
+  view.articleVersion++;
+  finish({ entries: [entry], hasMore: false });
+  await refresh;
+  expect(view.openArticle).not.toHaveBeenCalled();
+});
+
+it('the toolbar refresh click reloads the selected article, not only the list', async () => {
+  const { view, plugin } = fixture();
+  view.bundle = plugin.state.cache[entry.id]; view.mode = 'original';
+  view.saveChannel = vi.fn(); view.openArticle = vi.fn(async () => {});
+  view.applyAppearance = vi.fn();
+  Object.assign(view.contentEl, { empty() {}, toggleClass() {}, setCssProps() {} });
+  let refresh!: () => void;
+  view.addIconButton = (_parent: unknown, icon: string, _label: string, action: () => void) => {
+    if (icon === 'settings') throw new Error('toolbar complete');
+    if (icon === 'refresh-cw') refresh = action;
+    return element('button');
+  };
+  expect(() => view.build()).toThrow('toolbar complete');
+  refresh();
+  await vi.waitFor(() => expect(view.openArticle).toHaveBeenCalledWith(entry, undefined, 'original'));
 });

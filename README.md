@@ -22,6 +22,7 @@ Read Qiaomu feeds and your own RSS / Atom subscriptions in a native Obsidian vie
 - **我的订阅**：添加 RSS / Atom 地址、重命名、分组、取消订阅；OPML 导入预览、去重与导出。个人订阅直接在本机获取，无需乔木账号。
 
 - 阅读优先双栏：紧凑工具栏、可拖动调宽的列表、一键专注阅读；有配图的文章在列表中显示本地缓存缩略图。
+- 文章目录：点击播放左侧的目录图标，在右侧查看当前文章的小标题；支持层级缩进、点击跳转和滚动定位。目录右侧的阅读设置图标可直接调整字体与配色。文章及阅读版本切换后目录同步更新，没有小标题时显示空态。
 - 分组频道选择器：聚合、个人分组、乔木频道和订阅源各自归类，使用图标或名称缩写快速识别。
 - 插件设置和正文工具栏共用阅读设置，前台面板跟随吸顶工具栏：内置朱雀仿宋常用字集，以及系统宋体/黑体和自选设备字体；支持 14–32px 字号、1.5–2.4 倍行距和 28/36/44 字版心宽度；调整立即生效并在重启后保留。
 - 浏览所有频道的最近 100 篇文章；单个频道按游标加载更早文章。
@@ -40,6 +41,8 @@ Read Qiaomu feeds and your own RSS / Atom subscriptions in a native Obsidian vie
 本插件参考自有 [QMReader iOS](https://github.com/joeseesun/qmreader-ios) 的产品交互，根据 [QMReader 服务](https://github.com/joeseesun/qmreader) 的公共 API 独立开发。它不是其他 Obsidian RSS 插件的 fork。
 
 ## 安装
+
+文章列表右键或阅读器「更多」菜单中的 **从本地删除**，只在当前库隐藏文章，刷新后也不会重新出现。删除后可撤销，或在插件设置 → 订阅 → 已删除文章中搜索与恢复。收藏、稍后读关系、阅读记录及已保存的笔记保留；同步插件配置时，个人其他设备也可能同步这些隐藏记录。
 
 需要 Obsidian **1.13.0 或更新版本**。
 
@@ -175,3 +178,5 @@ Use the speaker button in an article, or select text and choose Read aloud. Paus
 Qiaomu Audio is optional. Both plugins can read independently; when installed together they pause each other on playback. Copy preferences explicitly once and reuse downloaded local models without coupling plugin installation. Mac system speech automatically finds installed enhanced voices; auditioning preserves your reading sentence.
 
 Online speech sends the spoken text to the provider you choose; paid services bill your account by usage. Native Mac speech and local models synthesize on the device. Browser system voices may require a network connection.
+
+公开阅读连接失败时可自动尝试 `rss-edge.qiaomu.ai`（Cloudflare 备用入口），仅发送与主阅读接口相同的公开 GET 请求；不转发账号凭据、自定义服务、AI 调用或写操作。

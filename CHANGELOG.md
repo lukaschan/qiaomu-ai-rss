@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.32.4
+
+- List a show only once in Qiaomu picks: when a Xiaoyuzhou pick has its own Qiaomu close-reading site (`<id>-zh`), only the close reading is shown.
+
+## 0.32.3
+
+- With a custom Qiaomu picks selection, sources that join the default catalog later are now picked automatically, once. Sources you have already seen and left unticked are never re-added. Readers coming from 0.32.2 or earlier get the eight new Chinese close-reading podcasts added to their selection.
+
+## 0.32.2
+
+- Feature every Qiaomu close-reading podcast source (id ending in `-zh` with a `*.qiaomu.ai` site) automatically, so new sites such as the eight Chinese-podcast close readings (张小珺、42章经、晚点聊、十字路口、AI炼金术、三五环、知行小酒馆、面基) appear under Qiaomu Channels → Podcasts without a plugin release.
+
+## 0.32.1
+
+- Recover standalone HTTP(S) image references with unbalanced alt-text brackets in cached AI rewrites; keep normal Markdown, code examples and remote-image preferences unchanged.
+
+## 0.31.0
+
+- Add a rendered-article outline with heading hierarchy, click navigation and scroll tracking across original, rewritten, translated and local Markdown content.
+- Expose reading settings beside the outline and play controls, soften their default colors, and retain accessible controls in narrow panes.
+
+## 0.30.2
+
+- Show Qiaomu's six Chinese close-reading podcasts (lex-zh, allin-zh, nopriors-zh, cogrev-zh, trainingdata-zh, unsupervised-zh) under Qiaomu Channels → Podcasts, before Xiaoyuzhou picks, and mix their latest episodes into the All feed.
+
 ## 0.29.2
 
 - Expand narration controls in place with circular progress; narrow readers show only Play and More.

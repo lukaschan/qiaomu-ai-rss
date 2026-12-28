@@ -2,11 +2,13 @@ import { FeedIndex } from './feed-index';
 import { ListWindow } from './list-window';
 import { LazyThumbnails } from './lazy-thumbnails';
 import { ToolbarTips } from './toolbar-tips';
-import { curatedChannels, curatedCommunityChannels, curatedPageEntries, loadCuratedPages, filterCuratedEntries, keepCuratedEntry, pickedSources } from './curated-sources';
+import { ConfirmAction } from './subscription-ui';
+import { jumpToArticleSection, type OutlineContext } from './article-outline';
+import { curatedChannels, curatedCommunityChannels, curatedPageEntries, loadCuratedPages, filterCuratedEntries, keepCuratedEntry, pickNewCuratedSources, pickedSources } from './curated-sources';
 import type { RssApi } from './api';
 import type { CollectionItem } from './collection';
 import { todayLabel } from './daily-note';
-import { groupsInOrder, personalSources } from './personal-library';
+import { groupsInOrder, personalSources, personalArticleEntries, personalArticleKey } from './personal-library';
 import { SourceIcons } from './source-icons';
 import { addSearchClear } from './search-clear';
 import { ChannelPicker, channelMark, type ChannelChoice } from './channel-picker';
@@ -16,7 +18,8 @@ import { vaultSourceId } from './vault-source';
 import { enableImageDrag, prepareMarkdownImageDrags } from './image-drag';
 import { articleSelection } from './speech-source';
 import type { CaptureAction } from './selection';
-import { SelectionCapture } from './selection';
+import { SelectionCapture, selectionSection } from './selection';
+import { captureTextFragment, captureTextQuote, highlightTextQuote, parseTextQuote } from './excerpt-anchor';
 import { readingFonts, selectableFonts, fontFamily } from './fonts';
 import { articleFragment } from './content';
 import { saveArticlePdf } from './desktop-export';
@@ -27,8 +30,8 @@ import { cleanExcerpt } from './excerpt';
 import { AudioDock, pauseVideos, renderMedia, stopMedia, videoEmbedUrl } from './media';
 import { uniqueRemoteEntries, wechatArticleKey, xiaoyuzhouEpisodeKey } from './wechat-articles';
 import { platformOf, PLATFORMS, type LinkPlatform } from './platform';
-import { featuredXiaoyuzhouPodcasts, mergeFeaturedPodcasts, qiaomuChannelDivider, qiaomuDividerIcons, qiaomuDividers, qiaomuFeaturedEntries } from './discovery';
-import { articleNoteKey, modeLabel, modeSchema, readingFontSchema, readingThemeSchema, safeUrl, titleOf, type ChannelState, type Bundle, type Entry, type Mode } from './model';
+import { featuredPodcasts, mergeFeaturedPodcasts, qiaomuChannelDivider, qiaomuDividerIcons, qiaomuDividers, qiaomuFeaturedEntries } from './discovery';
+import { articleNoteKey, modeLabel, modeSchema, readingFontSchema, readingThemeSchema, safeUrl, titleOf, originalTitleOf, type ChannelState, type Bundle, type Entry, type Mode } from './model';
 import { dividerLabel, relativeTime, t } from './i18n';
 import { agentAvailable, articleSnapshot, askAgent } from './agent-bridge';
 import { notifyContextChanged, type ContextSnapshot } from './qiaomu-context';
@@ -80,7 +83,7 @@ export class ReaderView extends ItemView {
     };
     const savedBundle = saved.bundle ? { ...saved.bundle, entry: hydrate(saved.bundle.entry) } : null;
     this.entries = this.personalScope() ? this.localEntries() : filterCuratedEntries(this.plugin.state, this.source || this.plugin.state.settings.pickedSourceIds !== null ? saved.entries.map(hydrate) : qiaomuFeaturedEntries(saved.entries.map(hydrate)));
-    this.bundle = savedBundle && (!keepCuratedEntry(this.plugin.state, savedBundle.entry) || !this.source && this.plugin.state.settings.pickedSourceIds === null && !qiaomuFeaturedEntries([savedBundle.entry]).length) ? null : savedBundle;
+    this.bundle = savedBundle && (this.plugin.articleHidden(savedBundle.entry) || !keepCuratedEntry(this.plugin.state, savedBundle.entry) || !this.source && this.plugin.state.settings.pickedSourceIds === null && !qiaomuFeaturedEntries([savedBundle.entry]).length) ? null : savedBundle;
     this.expandWindowTo(savedBundle?.entry.id);
     this.mode = saved.mode;
     this.filter = saved.filter; this.query = saved.query; this.unreadSession = new Set(saved.unread);
@@ -89,7 +92,7 @@ export class ReaderView extends ItemView {
     this.searchInput.value = this.query; this.searchBox.toggleClass('is-hidden', !this.query);
     this.contentEl.toggleClass('qrs-has-article', !!this.bundle);
     this.renderFilters(); this.renderList(); this.renderReader(); this.restoreOffsets();
-    if (this.bundle && (saved.articlePending || !this.bundle.entry.content && this.bundle.entry.origin === 'local')) void this.openArticle(this.bundle.entry, saved);
+    if (this.bundle && (saved.articlePending || this.bundle.entry.sourceId === 'xnews' && (!this.bundle.rewrite?.bodyHtml || !this.bundle.entry.content) || !this.bundle.entry.content && this.bundle.entry.origin === 'local')) void this.openArticle(this.bundle.entry, saved);
   }
   private markdownComponent?: Component;
   private selectionCapture?: SelectionCapture;
@@ -164,7 +167,7 @@ export class ReaderView extends ItemView {
     this.toolbarTips = new ToolbarTips(this.contentEl);
     this.registerDomEvent(this.contentEl.ownerDocument, 'pointerdown', event => {
       const target = event.target as HTMLElement;
-      if (!this.appearanceOpen || target.closest?.('.qrs-reading-settings')) return;
+      if (!this.appearanceOpen || target.closest?.('.qrs-reading-settings,[data-qrs-appearance]')) return;
       this.appearanceOpen = false; this.reader.querySelector('.qrs-reading-settings')?.remove();
       this.reader.querySelector('[aria-controls="' + this.appearanceId + '"]')?.setAttribute('aria-expanded', 'false');
       this.run(() => this.plugin.persist());
@@ -176,13 +179,16 @@ export class ReaderView extends ItemView {
       if (!(target instanceof this.contentEl.ownerDocument.defaultView!.HTMLElement) || !target.closest('.qrs-article') || !this.bundle) return;
       event.preventDefault();
       const bundle = this.bundle, mode = this.mode, note = this.plugin.currentNote();
-      const selection = this.contentEl.ownerDocument.getSelection();
-      const prose = target.closest('.qrs-article')?.querySelector('.qrs-prose');
-      const excerpt = selection && prose?.contains(selection.anchorNode) && prose.contains(selection.focusNode) ? selection.toString().trim() : '';
+      const prose = target.closest('.qrs-article')?.querySelector<HTMLElement>('.qrs-prose');
+      const range = articleSelection(prose);
+      const excerpt = range?.toString().trim() || '';
+      const section = selectionSection(prose, range, titleOf(bundle.entry));
+      const quote = captureTextQuote(prose, range);
+      const textFragment = mode === 'original' ? captureTextFragment(prose, range) : undefined;
       const append = async (current: boolean) => {
         try {
           this.plugin.remember(bundle);
-          const result = await this.plugin.appendToDailyNote(bundle.entry, excerpt, mode, current && note ? note : undefined);
+          const result = await this.plugin.appendToDailyNote(bundle.entry, excerpt, mode, current && note ? note : undefined, section, quote, textFragment);
           new Notice(result.added ? t('notice.appendedToNote', { name: result.file.basename }) : t('notice.alreadyInNote'));
         } catch (error) { new Notice(error instanceof Error ? error.message : t('notice.cannotAppend')); }
       };
@@ -195,7 +201,7 @@ export class ReaderView extends ItemView {
         menu.addSeparator().addItem(item => item.setTitle(t('capture.copyLink')).setIcon('copy').onClick(async () => { try { await this.contentEl.ownerDocument.defaultView!.navigator.clipboard.writeText(link); } catch { new Notice(t('capture.copyFailed')); } }));
         if (this.plugin.state.settings.labCollection) menu.addItem(item => item.setTitle(t('lab.apply')).setIcon('file-audio').onClick(() => this.plugin.submitCollection(link)));
       }
-      const speechRange = articleSelection(prose as HTMLElement | null);
+      const speechRange = range;
       if (speechRange) menu.addSeparator().addItem(item => item.setTitle(t('speech.selection')).setIcon('volume-2').onClick(() => this.plugin.speech.start(this, speechRange)));
       const snapshot = this.agentSnapshot();
       if (snapshot && agentAvailable(this.app)) menu.addSeparator().addItem(item => item.setTitle(t('capture.askAi')).setIcon('sparkles').onClick(() => { void askAgent(this.app, snapshot, excerpt); }));
@@ -205,18 +211,22 @@ export class ReaderView extends ItemView {
       const bundle = this.bundle, mode = this.mode;
       if (!bundle || !this.plugin.state.settings.selectionPopup) return null;
       const note = this.plugin.currentNote();
-      const capture = async (text: string, current: boolean) => {
+      const capture = async (text: string, range: Range, current: boolean) => {
+        const prose = this.reader.querySelector<HTMLElement>('.qrs-prose');
+        const section = selectionSection(prose, range, titleOf(bundle.entry));
+        const quote = captureTextQuote(prose, range);
+        const textFragment = mode === 'original' ? captureTextFragment(prose, range) : undefined;
         try {
           this.plugin.remember(bundle);
           const result = current && note
-            ? await this.plugin.appendToDailyNote(bundle.entry, text, mode, note)
-            : await this.plugin.noteArticle(bundle.entry, text, mode);
+            ? await this.plugin.appendToDailyNote(bundle.entry, text, mode, note, section, quote, textFragment)
+            : await this.plugin.noteArticle(bundle.entry, text, mode, section, quote, textFragment);
           new Notice(result.added ? t('notice.excerptAddedTo', { name: result.file.basename }) : t('notice.excerptAlready'));
         } catch (error) { new Notice(error instanceof Error ? error.message : t('notice.excerptFailed')); }
       };
       const actions: CaptureAction[] = [
-        { label: t('capture.appendDaily'), icon: 'calendar-plus', save: (text: string) => capture(text, false) },
-        { label: note ? t('capture.appendCurrent', { name: note.basename }) : t('capture.appendCurrentEmpty'), icon: 'file-pen-line', disabled: !note, save: (text: string) => capture(text, true) },
+        { label: t('capture.appendDaily'), icon: 'calendar-plus', save: (text, range) => capture(text, range, false) },
+        { label: note ? t('capture.appendCurrent', { name: note.basename }) : t('capture.appendCurrentEmpty'), icon: 'file-pen-line', disabled: !note, save: (text, range) => capture(text, range, true) },
       ];
       // Only when Qiaomu Agent is installed and enabled; checked each time the popup opens.
       const snapshot = agentAvailable(this.app) ? this.agentSnapshot() : null;
@@ -227,6 +237,7 @@ export class ReaderView extends ItemView {
     return Promise.resolve();
   }
   onClose(): Promise<void> {
+    this.reader?.ownerDocument.defaultView?.CSS?.highlights?.delete('qrs-excerpt-target');
     this.toolbarTips?.dispose();
     this.plugin.speech?.detach(this);
     stopMedia(this.reader); this.audioDock?.stop();
@@ -236,6 +247,7 @@ export class ReaderView extends ItemView {
     if (this.windowFrame) this.contentEl.ownerDocument.defaultView?.cancelAnimationFrame(this.windowFrame);
     this.selectionCapture?.dispose();
     this.closed = true; this.listVersion++; this.articleVersion++; this.clearImages(); this.clearThumbnails(); this.contentEl.onkeydown = null;
+    this.plugin.releaseArticleOutline(this);
     return this.plugin.persist().catch(() => undefined);
   }
   reset() {
@@ -293,7 +305,7 @@ export class ReaderView extends ItemView {
     }), 8000);
   }
   private addIconButton(parent: HTMLElement, icon: string, label: string, action: () => void): HTMLButtonElement {
-    const button = parent.createEl('button', { cls: 'qrs-icon', attr: { 'data-qrs-label': label } });
+    const button = parent.createEl('button', { cls: 'clickable-icon qrs-icon', attr: { 'data-qrs-label': label } });
     setIcon(button, icon); button.createSpan({ cls: 'qrs-visually-hidden', text: label }); button.addEventListener('click', action); return button;
   }
   refreshPreferences() { this.selectionCapture?.clear(); this.applyAppearance(); if (this.appearanceOpen) this.renderReader(true); }
@@ -324,13 +336,15 @@ export class ReaderView extends ItemView {
     const body = root.createDiv('qrs-layout');
     const sidebar = body.createEl('aside', { cls: 'qrs-sidebar' });
     const bar = sidebar.createDiv('qrs-sidebar-toolbar');
-    this.channelButton = bar.createEl('button', { cls: 'qrs-channel', attr: { 'aria-haspopup': 'dialog' } });
+    this.channelButton = bar.createEl('button', { cls: 'clickable-icon qrs-channel', attr: { 'aria-haspopup': 'dialog' } });
     this.renderChannel(); this.channelButton.addEventListener('click', () => this.pickChannel());
-    this.addIconButton(bar, 'plus', t('reader.discover'), () => { void this.plugin.openDiscovery(); });
-    this.addIconButton(bar, 'search', t('reader.searchTooltip'), () => this.toggleSearch());
-    this.addIconButton(bar, 'list-filter', t('pick.title'), () => this.plugin.pickCuratedSources());
-    this.refreshButton = this.addIconButton(bar, 'refresh-cw', t('reader.refresh'), () => { void this.loadEntries(false, true); });
-    this.collectionSettingsButton = this.addIconButton(bar, 'settings', t('reader.pluginSettings'), () => this.plugin.openCollectionSettings());
+    const tools = bar.createDiv('qrs-sidebar-actions');
+    this.addIconButton(tools, 'plus', t('reader.discover'), () => { void this.plugin.openDiscovery(); });
+    this.addIconButton(tools, 'search', t('reader.searchTooltip'), () => this.toggleSearch());
+    this.addIconButton(tools, 'list-filter', t('pick.title'), () => this.plugin.pickCuratedSources());
+    this.addIconButton(tools, 'check-check', t('reader.markAllRead'), () => this.confirmMarkAllRead());
+    this.refreshButton = this.addIconButton(tools, 'refresh-cw', t('reader.refresh'), () => { void this.refreshCurrent(); });
+    this.collectionSettingsButton = this.addIconButton(tools, 'settings', t('reader.pluginSettings'), () => this.plugin.openCollectionSettings());
     this.filters = sidebar.createDiv({ cls: 'qrs-filters', attr: { role: 'group' } });
     this.renderFilters();
     this.searchBox = sidebar.createDiv('qrs-search-box'); this.searchBox.toggleClass('is-hidden', !this.query);
@@ -437,6 +451,12 @@ export class ReaderView extends ItemView {
   }
   showPersonalSource(id: string) { this.selectSource(id); }
   private collectionScope() { return this.source === '@collection' || this.source === '@collection-all'; }
+  refreshMovedArticle(id: string, sourceId: string, sourceName: string) {
+    if (this.bundle?.entry.id === id) { Object.assign(this.bundle.entry, { sourceId, sourceName }); this.renderReader(true); }
+    this.entries = this.personalScope() ? this.localEntries() : this.entries.filter(entry => entry.id !== id);
+    this.renderList();
+    if (!this.personalScope() && !this.collectionScope()) void this.loadEntries(false, true);
+  }
   moderationEntries() { return [...this.entries, ...(this.bundle ? [this.bundle.entry] : [])]; }
   removeDeletedArticles() {
     this.entries = this.entries.filter(entry => !this.plugin.articleDeleted(entry));
@@ -448,6 +468,26 @@ export class ReaderView extends ItemView {
     }
     this.renderList();
   }
+  refreshLocalDeletions(restored: Entry[] = []) {
+    if (this.closed || !this.list) return;
+    const previous = this.windowEntries;
+    for (const entry of restored) if (!this.entries.some(item => item.id === entry.id)) this.entries.push(entry);
+    if (this.bundle && this.plugin.localArticleDeleted(this.bundle.entry)) {
+      const index = previous.findIndex(entry => entry.id === this.bundle?.entry.id);
+      const next = index >= 0 ? previous.slice(index + 1).find(entry => !this.plugin.articleHidden(entry)) : undefined;
+      this.plugin.speech.detach(this); stopMedia(this.reader); this.audioDock?.stop(); this.stopRestoring();
+      ++this.articleVersion; this.bundle = null; this.articleLoading = false; this.message = '';
+      this.contentEl.removeClass('qrs-has-article'); this.reader.setAttribute('aria-busy', 'false');
+      this.renderReader(); this.renderList(); this.saveChannel();
+      if (next) { const top = this.list.scrollTop; void this.openArticle(next).finally(() => { if (!this.closed) this.list.scrollTop = top; }); }
+    } else this.renderList();
+  }
+  private deleteLocal(entry: Entry) {
+    this.run(() => this.plugin.deleteArticleLocally(entry));
+  }
+  private collectionEntry(job: CollectionItem): Entry {
+    return { id: job.entryId!, sourceId: 'user-submitted', origin: 'qiaomu', title: job.title || job.url, link: job.url };
+  }
   private vaultScope() { return this.source.startsWith('@vault:'); }
   private qiaomuGroupIds(source = this.source) {
     const divider = source.startsWith('@qiaomu:') ? source.slice(8) : '';
@@ -458,7 +498,7 @@ export class ReaderView extends ItemView {
     return this.plugin.state.subscriptions.filter(feed => this.source === '@local' || feed.id === this.source ||
       (this.source.startsWith('@group:') && this.plugin.state.sourceMeta[feed.id]?.groupId === this.source.slice(7)));
   }
-  private localEntries() { return this.feedIndex.update(this.selectedFeeds()); }
+  private localEntries() { return [...this.feedIndex.update(this.selectedFeeds()), ...personalArticleEntries(this.plugin.state, this.source)].sort((a, b) => (b.publishedTs || 0) - (a.publishedTs || 0)); }
   showSubscriptions() { this.selectSource('@local', false); }
   showSubscription(id: string) {
     if (this.plugin.state.subscriptions.some(feed => feed.id === id)) this.selectSource(id, false);
@@ -568,8 +608,42 @@ export class ReaderView extends ItemView {
   }
   private navigate(direction: number) {
     const query = this.query.trim().toLocaleLowerCase();
-    const entries = this.collectionScope() ? this.collectionItems.filter(job => job.status === 'complete' && job.entryId && `${job.title} ${job.url} ${job.submitter || ''}`.toLocaleLowerCase().includes(query)).map(job => ({ id: job.entryId!, sourceId: 'user-submitted', origin: 'qiaomu' as const, title: job.title || job.url, link: job.url })) : this.visibleEntries(); const index = entries.findIndex(entry => entry.id === this.bundle?.entry.id);
+    const entries = this.collectionScope() ? this.collectionItems.filter(job => (!job.entryId || !this.plugin.articleHidden(this.collectionEntry(job))) && job.status === 'complete' && job.entryId && `${job.title} ${job.url} ${job.submitter || ''}`.toLocaleLowerCase().includes(query)).map(job => ({ id: job.entryId!, sourceId: 'user-submitted', origin: 'qiaomu' as const, title: job.title || job.url, link: job.url })) : this.visibleEntries(); const index = entries.findIndex(entry => entry.id === this.bundle?.entry.id);
     const next = entries[index + direction]; if (next) void this.openArticle(next);
+  }
+  private async syncVisibleTitles(version: number) {
+    const state = this.plugin.state, source = this.source;
+    const current = () => !this.closed && this.listVersion === version && this.source === source && this.plugin.state === state;
+    try {
+    const ids = this.visibleEntries().filter(entry => entry.origin !== 'local' && entry.origin !== 'vault' && !entry.titleZh && /[A-Za-z]{3}/.test(entry.title)).slice(0, 40).map(entry => entry.id);
+    if (!ids.length) return;
+      let result = await this.plugin.api().refreshTitles(ids, true);
+      for (let attempt = 0; attempt < 60 && current(); attempt++) {
+        let changed = false;
+        for (const item of result.titles) {
+          if (!item.titleZh) continue;
+          for (const entry of this.entries) if (entry.id === item.id && entry.title === item.title && entry.titleZh !== item.titleZh) { entry.titleZh = item.titleZh; changed = true; }
+          if (this.bundle?.entry.id === item.id && this.bundle.entry.title === item.title) { this.bundle.entry.titleZh = item.titleZh; }
+        }
+        if (changed) { this.renderList(); this.renderReader(true); await this.plugin.persist(); }
+        if (!result.pending) break;
+        await new Promise(resolve => window.setTimeout(resolve, 2000));
+        if (!current()) return;
+        result = await this.plugin.api().refreshTitles(ids);
+      }
+    } catch { /* Originals remain usable with old servers or unavailable AI. */ }
+  }
+  private async refreshCurrent() {
+    const articleVersion = this.articleVersion;
+    await this.loadEntries(false, true);
+    if (this.closed || articleVersion !== this.articleVersion || !this.bundle) return;
+    const opened = this.bundle.entry;
+    // The refreshed subscription list has the latest local body; the open bundle is a snapshot.
+    const entry = opened.origin === 'local'
+      ? this.entries.find(item => item.id === opened.id && item.sourceId === opened.sourceId) ?? opened
+      : opened;
+    this.saveChannel();
+    await this.openArticle(entry, this.plugin.state.channelStates[this.channelKey()], this.mode);
   }
   private async loadEntries(more = false, force = false) {
     if (this.loading && more) return;
@@ -639,7 +713,7 @@ export class ReaderView extends ItemView {
       this.cursor = page.nextCursor || ''; this.hasMore = !!page.hasMore && !!this.cursor;
       if (!this.source && !more) {
         this.renderList();
-        const featured = featuredXiaoyuzhouPodcasts(state.sources).filter(source => picked === null || picked.has(source.id));
+        const featured = featuredPodcasts(state.sources).filter(source => picked === null || picked.has(source.id));
         void Promise.allSettled(featured.map(source => api.entries(source.id, '', 1))).then(async latest => {
           if (this.closed || version !== this.listVersion || state !== this.plugin.state) return;
           this.featuredEpisodes = latest.flatMap(result => result.status === 'fulfilled' ? result.value.entries : []);
@@ -656,7 +730,9 @@ export class ReaderView extends ItemView {
       if (this.closed || version !== this.listVersion) return;
       this.status.setText(`${error instanceof Error ? error.message : t('error.networkUnavailable')}${this.entries.length ? t('reader.showingCached') : t('reader.refreshRetry')}`);
     } finally {
-      if (!this.closed && version === this.listVersion) { this.loading = false; this.refreshButton.removeClass('is-loading'); this.renderList(); }
+      if (!this.closed && version === this.listVersion) { this.loading = false; this.refreshButton.removeClass('is-loading'); this.renderList();
+        if (force && !more && !this.personalScope() && !this.vaultScope() && !this.collectionScope()) void this.syncVisibleTitles(version);
+      }
     }
   }
   private catalogFeedback(message: string, retry: () => Promise<void>) {
@@ -681,6 +757,7 @@ export class ReaderView extends ItemView {
     }
     if (!current()) return;
     state.sources = result.sources;
+    pickNewCuratedSources(state);
     // A local UI/storage error must not be reported as a failed network request.
     const apply = async () => {
       if (!current()) return;
@@ -695,6 +772,29 @@ export class ReaderView extends ItemView {
       }
     };
     await apply();
+  }
+  private confirmMarkAllRead() {
+    const entries = this.visibleEntries();
+    const entryIds = [...new Set(entries.map(entry => entry.id))];
+    const overflow = new Set([...this.plugin.state.readIds, ...entryIds]).size > 5000;
+    const description = t('reader.markAllReadConfirm') + (overflow ? ' ' + t('reader.markAllReadLimit') : '');
+    new ConfirmAction(this.plugin, t('reader.markAllRead'), description, async () => {
+      const previous = this.plugin.state.readIds;
+      if (!overflow && new Set([...previous, ...entryIds]).size > 5000) { this.confirmMarkAllRead(); return; }
+      const selected = new Set(entryIds);
+      const updated = [...previous.filter(id => !selected.has(id)), ...entryIds].slice(-5000);
+      this.plugin.state.readIds = updated;
+      await this.plugin.persist(() => {
+        const current = this.plugin.state.readIds;
+        if (current === updated) this.plugin.state.readIds = previous;
+        else {
+          const before = new Set(previous), bulk = new Set(updated);
+          const concurrent = current.filter(id => !bulk.has(id) || before.has(id));
+          this.plugin.state.readIds = [...new Set([...previous.filter(id => !bulk.has(id)), ...concurrent])].slice(-5000);
+        }
+      });
+      this.unreadSession.clear(); this.renderList(); this.renderReader(true);
+    }).open();
   }
   private contentKey(entry: Entry) { const key = wechatArticleKey(entry.link) || xiaoyuzhouEpisodeKey(entry.link); return key ? `${entry.sourceId}:${key}` : ''; }
   private visibleEntries(): Entry[] {
@@ -715,14 +815,16 @@ export class ReaderView extends ItemView {
       for (const entry of state.entries) if (!byId.has(entry.id)) byId.set(entry.id, entry);
       for (const bundle of Object.values(state.favorites)) if (!byId.has(bundle.entry.id)) byId.set(bundle.entry.id, bundle.entry);
       for (const bundle of Object.values(state.savedArticles)) if (!byId.has(bundle.entry.id)) byId.set(bundle.entry.id, bundle.entry);
+      for (const entry of personalArticleEntries(state, '@local')) if (!byId.has(entry.id)) byId.set(entry.id, entry);
       entries = state.readLater.map(id => byId.get(id)).filter((entry): entry is Entry => !!entry);
     } else entries = this.entries;
     const query = this.query.trim().toLocaleLowerCase(), group = this.qiaomuGroupIds();
+    const personalIds = new Set(personalArticleEntries(state, this.source).map(entry => entry.id));
     const inScope = (entry: Entry) => this.vaultScope() ? entry.origin === 'vault' && entry.sourceId === this.source : this.personalScope()
-      ? entry.origin === 'local' && (this.source === '@local' || selected.has(entry.sourceId))
+      ? personalIds.has(entry.id) || entry.origin === 'local' && (this.source === '@local' || selected.has(entry.sourceId))
       : entry.origin !== 'local' && entry.origin !== 'vault' && (!this.source || (this.source.startsWith('@qiaomu:') ? group.has(entry.sourceId) : entry.sourceId === this.source));
     return uniqueRemoteEntries(entries, this.bundle?.entry.id).filter(entry => (this.filter === 'later' || inScope(entry)) &&
-      !this.plugin.articleDeleted(entry) && keepCuratedEntry(state, entry) && (state.settings.pickedSourceIds !== null || entry.sourceId !== 'levelingup') && (this.platform === 'all' || !this.communityScope() || platformOf(entry.link) === this.platform) &&
+      !this.plugin.articleHidden(entry) && (personalIds.has(entry.id) || keepCuratedEntry(state, entry)) && (personalIds.has(entry.id) || state.settings.pickedSourceIds !== null || entry.sourceId !== 'levelingup') && (this.platform === 'all' || !this.communityScope() || platformOf(entry.link) === this.platform) &&
       (this.filter !== 'unread' || !this.relatedContentIds(entry).some(id => readIds.has(id)) || this.unreadSession.has(entry.id) || entry.id === this.bundle?.entry.id) &&
       (!query || `${titleOf(entry)} ${entry.title} ${entry.summary || ''} ${this.sourceName(entry)}`.toLocaleLowerCase().includes(query)));
   }
@@ -775,7 +877,7 @@ export class ReaderView extends ItemView {
     const focusedId = (this.contentEl.ownerDocument.activeElement as HTMLElement)?.closest('[data-collection-id]')?.getAttribute('data-collection-id');
     this.list.empty();
     const query = this.query.trim().toLocaleLowerCase();
-    const items = this.collectionItems.filter(job => `${job.title} ${job.url} ${job.submitter || ''}`.toLocaleLowerCase().includes(query));
+    const items = this.collectionItems.filter(job => (!job.entryId || !this.plugin.articleHidden(this.collectionEntry(job))) && `${job.title} ${job.url} ${job.submitter || ''}`.toLocaleLowerCase().includes(query));
     if (!items.length) this.list.createDiv({ cls: 'qrs-collection-empty', text: this.loading ? t('reader.loadingEntries') : query ? t('reader.emptyFilter') : t('lab.emptyRequests') });
     for (const job of items) {
       const row = this.list.createDiv({ cls: 'qrs-entry qrs-collection-entry', attr: { 'data-collection-id': job.id } });
@@ -788,10 +890,12 @@ export class ReaderView extends ItemView {
       copy.createDiv('qrs-entry-title').createEl('h3', { text: job.title || job.url });
       const status = copy.createDiv('qrs-summary qrs-collection-status');
       setIcon(status.createSpan({ attr: { 'aria-hidden': 'true' } }), { complete: 'check', running: 'loader-circle', queued: 'clock-3', failed: 'circle-alert' }[job.status]);
-      status.createSpan({ text: [t(`lab.status.${job.status}`), job.submitter].filter(Boolean).join(' · ') });
+      status.createSpan({ text: [t(`lab.status.${job.status}`), job.status === 'failed' && job.failure ? t(`lab.failure.${job.failure}`) : '', job.submitter].filter(Boolean).join(' · ') });
       if (url) row.oncontextmenu = event => {
         event.preventDefault();
         const menu = new Menu();
+        if (job.entryId && this.plugin.collectionAdminAvailable()) menu.addItem(item => item.setTitle(t('moderation.move')).setIcon('folder-input').onClick(() => this.plugin.openMoveArticle(this.collectionEntry(job))));
+        if (job.entryId) menu.addItem(item => item.setTitle(t('localDelete.action')).setIcon('trash-2').onClick(() => this.deleteLocal(this.collectionEntry(job))));
         menu.addItem(item => item.setTitle(t('capture.copyLink')).setIcon('link').onClick(() => { void navigator.clipboard.writeText(url); }));
         menu.showAtMouseEvent(event);
       };
@@ -907,15 +1011,20 @@ export class ReaderView extends ItemView {
       const title = copy.createDiv('qrs-entry-title');
       title.createSpan({ cls: read ? 'qrs-read-dot' : 'qrs-unread-dot', attr: { 'aria-hidden': 'true' } });
       title.createSpan({ cls: 'qrs-visually-hidden', text: read ? t('reader.read') : t('reader.unread') });
-      const bilingual = (entry.sourceId === 'podscribe-all-in-with-chamath-jason-sacks-friedberg' || entry.sourceId === 'podscribe-the-joe-rogan-experience') &&
-        !!entry.titleZh?.trim() && entry.titleZh.trim() !== entry.title.trim();
+      const bilingual = originalTitleOf(entry);
       const heading = bilingual ? title.createDiv('qrs-bilingual-heading') : title;
       heading.createEl('h3', { text: titleOf(entry) });
-      if (bilingual) heading.createDiv({ cls: 'qrs-original-title', text: entry.title });
+      if (bilingual) heading.createDiv({ cls: 'qrs-original-title', text: bilingual, attr: { lang: 'en' } });
       if (relatedIds.some(id => this.plugin.state.favorites[id])) setIcon(title.createSpan('qrs-bookmarked'), 'bookmark');
       if (summary) copy.createEl('p', { text: summary, cls: 'qrs-summary' }); else row.addClass('qrs-no-summary');
       this.renderThumbnail(row, entry);
       row.addEventListener('click', () => { void this.openArticle(record.entry); });
+      if (entry.origin !== 'vault') row.addEventListener('contextmenu', event => {
+        event.preventDefault();
+        const menu = new Menu().setUseNativeMenu(false);
+        if (this.plugin.canDeleteArticle(record.entry)) menu.addItem(item => item.setTitle(t('moderation.move')).setIcon('folder-input').onClick(() => this.plugin.openMoveArticle(record.entry)));
+        menu.addItem(item => item.setTitle(t('localDelete.action')).setIcon('trash-2').onClick(() => this.deleteLocal(record.entry))).showAtMouseEvent(event);
+      });
     }
     output.empty();
     const after = output.createDiv({ cls: 'qrs-window-spacer', attr: { 'aria-hidden': 'true' } });
@@ -946,14 +1055,14 @@ export class ReaderView extends ItemView {
     if (this.renderSamples.length > 60) this.renderSamples.shift();
   }
   private async openArticle(entry: Entry, resume?: ChannelState, preferredMode?: Mode) {
-    if (this.plugin.articleDeleted(entry)) { new Notice(t('moderation.deleted')); return; }
+    if (this.plugin.articleHidden(entry)) { new Notice(t(this.plugin.localArticleDeleted(entry) ? 'localDelete.done' : 'moderation.deleted')); return; }
     this.stopRestoring();
     // Keep this unread reading session navigable after opening marks entries read.
     if (this.filter === 'unread') this.unreadSession.add(entry.id);
     this.expandWindowTo(entry.id);
     const version = ++this.articleVersion; const state = this.plugin.state;
     this.audioDock?.open(entry);
-    this.bundle = state.cache[entry.id] || state.favorites[entry.id] || { entry, rewrite: entry.rewrite ?? null, translation: null, fetchedAt: 0 };
+    this.bundle = state.personalArticles[personalArticleKey(state.settings.baseUrl, entry.id)]?.bundle || state.cache[entry.id] || state.favorites[entry.id] || { entry, rewrite: entry.rewrite ?? null, translation: null, fetchedAt: 0 };
     state.readIds = [...new Set([...state.readIds, entry.id])].slice(-5000);
     // Open time feeds the 30-day source health stats; the queue consumes itself on open.
     state.readAt[entry.id] = Date.now();
@@ -987,7 +1096,7 @@ export class ReaderView extends ItemView {
         if (hydrated.content) { this.articleLoading = false; this.renderReader(); }
       }
       const { bundle, warnings } = entry.origin === 'vault' ? { bundle: await this.plugin.vaultSources.article(entry), warnings: [] } : await this.plugin.api().article(entry.id, entry, content => {
-        if (this.closed || version !== this.articleVersion || this.plugin.articleDeleted(entry)) return;
+        if (this.closed || version !== this.articleVersion || this.plugin.articleHidden(entry)) return;
         this.bundle = { ...content, rewrite: content.rewrite ?? this.bundle?.rewrite ?? null, translation: content.translation ?? this.bundle?.translation ?? null };
         this.mode = this.availableMode(this.requestedMode);
         this.articleLoading = false; this.reader.setAttribute('aria-busy', 'false');
@@ -995,7 +1104,7 @@ export class ReaderView extends ItemView {
         originalShown = this.mode === 'original';
         this.plugin.remember(this.bundle); this.run(() => this.plugin.persist());
       });
-      if (this.closed || version !== this.articleVersion || this.plugin.articleDeleted(entry)) return;
+      if (this.closed || version !== this.articleVersion || this.plugin.articleHidden(entry)) return;
       this.bundle = bundle; this.message = warnings.join('；');
       this.plugin.remember(bundle); this.run(() => this.plugin.persist());
     } catch (error) {
@@ -1014,13 +1123,13 @@ export class ReaderView extends ItemView {
   }
   /** Opens one article from outside the list, e.g. from Qiaomu Home. */
   openEntry(entry: Entry) { void this.openArticle(entry); }
-  showSavedArticle(bundle: Bundle, mode: Mode) {
-    if (this.plugin.articleDeleted(bundle.entry)) { new Notice(t('moderation.deleted')); return; }
+  showSavedArticle(bundle: Bundle, mode: Mode, section = '', quote = '') {
+    if (this.plugin.articleHidden(bundle.entry)) { new Notice(t(this.plugin.localArticleDeleted(bundle.entry) ? 'localDelete.done' : 'moderation.deleted')); return; }
     this.stopRestoring();
     this.articleVersion++; this.articleLoading = false; this.articleFailed = false;
     this.bundle = bundle; this.mode = mode; this.message = ''; this.audioDock?.open(bundle.entry);
     this.reader.setAttribute('aria-busy', 'false'); this.contentEl.addClass('qrs-has-article');
-    this.renderReader(); this.reader.scrollTop = 0; this.lastReaderTop = 0; this.reader.focus({ preventScroll: true }); this.renderList();
+    this.reader.scrollTop = 0; this.lastReaderTop = 0; this.renderReader(false, section, quote); this.reader.focus({ preventScroll: true }); this.renderList();
   }
   private readerFeedback(parent: Element, bundle: Bundle) {
     const feedback = parent.createDiv({ cls: 'qrs-feedback', attr: { role: 'status' } });
@@ -1081,11 +1190,21 @@ export class ReaderView extends ItemView {
       img.replaceWith(holder); holder.append(img); this.imageObserver.observe(img);
     }
   }
-  private renderReader(keepContent = false) {
+  private revealCapture(section: string, quote: string) {
+    const context = this.outlineContext();
+    if (quote) {
+      const selector = parseTextQuote(quote);
+      if (selector && highlightTextQuote(context, selector)) return;
+      new Notice(t('notice.excerptNotLocated'));
+    }
+    jumpToArticleSection(context, section);
+  }
+  private renderReader(keepContent = false, section = '', quote = '') {
+    this.reader.ownerDocument.defaultView?.CSS?.highlights?.delete('qrs-excerpt-target');
     this.toolbarTips?.hide();
     this.selectionCapture?.clear();
     const active = this.contentEl.ownerDocument.activeElement;
-    const focusedAction = this.reader.contains(active) ? active?.getAttribute('data-qrs-tip') : null;
+    const focusedAction = this.reader.contains(active) ? active?.getAttribute('data-qrs-action') || active?.getAttribute('data-qrs-tip') : null;
     const restoreFocus = active !== this.reader && this.reader.contains(active);
     const scroll = this.reader.scrollTop;
     const previous = keepContent ? this.reader.querySelector('.qrs-article') : null;
@@ -1118,6 +1237,7 @@ export class ReaderView extends ItemView {
         const keys = empty.createDiv('qrs-welcome-keys');
         for (const [key, label] of [['J / K', t('welcome.key.nextPrev')], ['[', t('welcome.key.collapse')], ['F', t('welcome.key.favorite')], ['M', t('welcome.key.later')], ['/', t('welcome.key.search')]]) { const item = keys.createSpan(); item.createEl('kbd', { text: key }); item.createSpan({ text: label }); }
       }
+      this.plugin.refreshArticleOutline(this);
       return;
     }
     const head = this.reader.createDiv('qrs-reader-head');
@@ -1134,6 +1254,12 @@ export class ReaderView extends ItemView {
     this.addIconButton(nav, 'chevron-up', t('reader.prevArticle'), () => this.navigate(-1));
     this.addIconButton(nav, 'chevron-down', t('reader.nextArticle'), () => this.navigate(1));
     const actions = toolbar.createDiv('qrs-actions');
+    const outlineButton = this.addIconButton(actions, 'list-tree', t('outline.title'), () => this.run(() => this.plugin.toggleArticleOutline(this)));
+    outlineButton.dataset.qrsOutline = ''; outlineButton.dataset.qrsAction = 'outline';
+    this.refreshOutlineButton();
+    const appearance = this.addIconButton(actions, 'type', t('reader.readingSettings'), () => { this.appearanceOpen = !this.appearanceOpen; this.renderReader(true); });
+    appearance.dataset.qrsAppearance = ''; appearance.dataset.qrsAction = 'reading-settings';
+    appearance.setAttribute('aria-controls', this.appearanceId); appearance.setAttribute('aria-expanded', String(this.appearanceOpen));
     this.plugin.speech.attach(this, actions);
     const favoriteId = this.relatedContentIds(bundle.entry).find(id => this.plugin.state.favorites[id]);
     const favorite = !!favoriteId;
@@ -1164,8 +1290,6 @@ export class ReaderView extends ItemView {
     });
     this.openArticleActions = anchor => {
       const menu = new Menu().setUseNativeMenu(false); const link = safeUrl(bundle.entry.link || '');
-      menu.addItem(item => item.setTitle(t('reader.readingSettingsMenu')).setIcon('type').onClick(() => { this.appearanceOpen = true; this.renderReader(true); }));
-      menu.addSeparator();
       if (bundle.entry.origin === 'vault' && bundle.entry.markdownPath) menu.addItem(item => item.setTitle(t('reader.openSourceFile')).setIcon('file-text').onClick(() => {
         void this.app.workspace.openLinkText(bundle.entry.markdownPath!, '', true);
       }));
@@ -1176,6 +1300,8 @@ export class ReaderView extends ItemView {
         try { await this.plugin.syncDeletedArticles(); } catch { /* Preserve cached reading when the service is offline. */ }
         if (!this.plugin.articleDeleted(bundle.entry)) await this.openArticle(bundle.entry);
       })));
+      if (bundle.entry.origin !== 'vault') menu.addSeparator().addItem(item => item.setTitle(t('localDelete.action')).setIcon('trash-2').onClick(() => this.deleteLocal(bundle.entry)));
+      if (this.plugin.canDeleteArticle(bundle.entry)) menu.addItem(item => item.setTitle(t('moderation.move')).setIcon('folder-input').onClick(() => this.plugin.openMoveArticle(bundle.entry)));
       if (this.plugin.canDeleteArticle(bundle.entry)) menu.addSeparator().addItem(item => item.setTitle(t('moderation.delete')).setIcon('trash-2').onClick(() => this.plugin.confirmDeleteArticle(bundle.entry)));
       menu.addSeparator();
       menu.addItem(item => item.setTitle(savedNote ? t('reader.openSavedNote') : t('reader.saveNote')).setIcon(savedNote ? 'file-check' : 'file-plus').onClick(() => {
@@ -1201,7 +1327,7 @@ export class ReaderView extends ItemView {
     };
     more.dataset.qrsArticleMore = 'true';
     more.onpointerdown = () => { moreSelection = articleSelection(this.speechContext()?.prose); };
-    if (focusedAction) Array.from(actions.querySelectorAll<HTMLElement>('[data-qrs-tip]')).find(button => button.dataset.qrsTip === focusedAction)?.focus({ preventScroll: true });
+    if (focusedAction) Array.from(actions.querySelectorAll<HTMLElement>('[data-qrs-action],[data-qrs-tip]')).find(button => (button.dataset.qrsAction || button.dataset.qrsTip) === focusedAction)?.focus({ preventScroll: true });
     if (this.appearanceOpen) this.renderAppearanceSettings(toolbar);
     if (previous) {
       previous.querySelector('.qrs-feedback')?.remove();
@@ -1209,7 +1335,7 @@ export class ReaderView extends ItemView {
         const feedback = this.readerFeedback(previous, bundle);
         previous.querySelector('h1')?.after(feedback);
       }
-      this.reader.append(previous); this.reader.scrollTop = scroll; this.restoreOffsets(); return;
+      this.reader.append(previous); this.reader.scrollTop = scroll; this.restoreOffsets(); this.plugin.refreshArticleOutline(this); return;
     }
     const article = this.reader.createEl('article', { cls: 'qrs-article' });
     const title = article.createEl('h1');
@@ -1219,10 +1345,9 @@ export class ReaderView extends ItemView {
       link.onclick = event => { event.preventDefault(); void this.app.workspace.openLinkText(bundle.entry.markdownPath!, '', true); };
     } else if (originalUrl) title.createEl('a', { text: titleOf(bundle.entry), href: originalUrl, cls: 'qrs-title-link', attr: { target: '_blank', rel: 'noopener noreferrer' } });
     else title.setText(titleOf(bundle.entry));
-    if ((bundle.entry.sourceId === 'podscribe-all-in-with-chamath-jason-sacks-friedberg' || bundle.entry.sourceId === 'podscribe-the-joe-rogan-experience' || bundle.entry.sourceId === 'user-submitted') &&
-      bundle.entry.titleZh?.trim() && bundle.entry.titleZh.trim() !== bundle.entry.title.trim()) {
+    if (originalTitleOf(bundle.entry)) {
       title.addClass('qrs-bilingual-title');
-      article.createDiv({ cls: 'qrs-article-original-title', text: bundle.entry.title });
+      article.createDiv({ cls: 'qrs-article-original-title', text: originalTitleOf(bundle.entry), attr: { lang: 'en' } });
     }
     if (podcast) {
       const episode = bundle.entry;
@@ -1247,8 +1372,18 @@ export class ReaderView extends ItemView {
         const prose = article.createDiv('qrs-prose');
         this.markdownComponent = new Component(); this.markdownComponent.load();
         void MarkdownRenderer.render(this.app, bundle.entry.markdown, prose, bundle.entry.markdownPath || '', this.markdownComponent)
-          .then(() => prepareMarkdownImageDrags(this.app, this.plugin.images, prose, bundle.entry.markdownPath || ''))
-          .catch(() => { prose.setText(t('reader.markdownFailed')); });
+          .then(async () => {
+            if (this.closed || !this.reader.contains(prose)) return;
+            await prepareMarkdownImageDrags(this.app, this.plugin.images, prose, bundle.entry.markdownPath || '');
+            if (!this.closed && this.reader.contains(prose)) {
+              this.plugin.refreshArticleOutline(this);
+              this.revealCapture(section, quote);
+            }
+          })
+          .catch(() => {
+            if (this.closed || !this.reader.contains(prose)) return;
+            prose.setText(t('reader.markdownFailed')); this.plugin.refreshArticleOutline(this);
+          });
       } else {
       const fragment = articleFragment(bundle, this.mode, article.ownerDocument, this.plugin.state.settings.remoteImages);
       if (fragment) { this.prepareImages(fragment); article.createDiv('qrs-prose').append(fragment); }
@@ -1256,7 +1391,18 @@ export class ReaderView extends ItemView {
       }
     } catch { article.createDiv({ cls: 'qrs-empty', text: t('reader.renderFailed') }); }
     this.reader.scrollTop = scroll; this.restoreOffsets();
+    this.plugin.refreshArticleOutline(this);
+    if (bundle.entry.origin !== 'vault') this.revealCapture(section, quote);
     notifyContextChanged(this.app, this.plugin.manifest.id);
+  }
+  outlineContext(): OutlineContext | null {
+    if (!this.bundle || this.closed) return null;
+    return { title: titleOf(this.bundle.entry), loading: this.articleLoading,
+      prose: this.reader.querySelector<HTMLElement>('.qrs-prose'), scroller: this.reader,
+      beforeJump: () => this.stopRestoring() };
+  }
+  refreshOutlineButton() {
+    this.reader?.querySelector('[data-qrs-outline]')?.setAttribute('aria-pressed', String(this.plugin.outlineOpen(this)));
   }
   /** The article as Qiaomu Agent should see it, or null when nothing is open. */
   speechContext() {

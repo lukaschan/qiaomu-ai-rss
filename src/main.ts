@@ -1,22 +1,30 @@
+import { MoveArticleModal } from './move-article';
+import { UpdateNotes } from './update-notes';
+import { UPDATE_ENTRIES } from './update-notes-release';
+import { locale as updateLocale } from './i18n';
+import { localDeletion, localDeletionMatcher } from './local-deletions';
+import { DeletedArticlesModal } from './deleted-articles';
 import { articleSelection } from './speech-source';
 import { BodyStore } from './body-store';
 import { SaveQueue } from './save-queue';
 import { RssSpeech } from './speech';
 import { SpeechSettingsModal } from './speech-settings';
 import { CuratedSourcePicker } from './curated-source-picker';
-import { applyCuratedPicks } from './curated-sources';
+import { applyCuratedPicks, defaultCuratedIds } from './curated-sources';
 import { watchPaneDividers } from "./pane-dividers";
 import { LabSettingsModal } from './lab-settings';
 import { applyDeletedEntries, remoteEntry } from './moderation';
 import { CollectionClient, syncCollectionTitles, type CollectionItem } from './collection';
-import { migrateLibrary, moveSources, registerSource } from './personal-library';
+import { migrateLibrary, moveSources, registerSource, personalArticleKey, placePersonalArticle } from './personal-library';
 import { EditorView } from '@codemirror/view';
 import { MarkdownView, Modal, Notice, Plugin, PluginSettingTab, Setting, TFile, type App, type SettingDefinitionItem, type SettingGroupItem } from 'obsidian';
 import { requestUrl } from 'obsidian';
 import { RssApi } from './api';
-import { folderPath, initialState, renameArticleNotes, modeLabel, modeSchema, readingFontSchema, readingThemeSchema, splitContentCache, stripFeedBodies, type Bundle, type Entry, type Mode, type State } from './model';
+import { DEFAULT_EXCERPT_TEMPLATE, folderPath, initialState, renameArticleNotes, modeLabel, modeSchema, readingFontSchema, readingThemeSchema, splitContentCache, stripFeedBodies, type Bundle, type Entry, type LocalDeletion, type Mode, type State } from './model';
 import { cleanCaptureMarkers, repairArticleLinks, appendDailyNoteLink, captureMoment, dailyNotePath, readDailyNoteSettings, renderDailyNoteTemplate } from './daily-note';
+import type { TextQuoteSelector } from './excerpt-anchor';
 import { ReaderView, VIEW_TYPE } from './view';
+import { OutlineView, OUTLINE_VIEW_TYPE } from './outline-view';
 import { contextProvider } from './agent-bridge';
 import { createHomeProvider } from './home';
 import { notifyHomeChanged } from './qiaomu-home';
@@ -38,6 +46,7 @@ function formatBytes(bytes: number): string {
 }
 
 export default class QiaomuRssPlugin extends Plugin {
+  updateNotes!: UpdateNotes;
   speech!: RssSpeech;
   private speechSettings?: SpeechSettingsModal;
   openSpeechSettings(onReady?: () => void) { this.speechSettings?.close(); this.speechSettings = new SpeechSettingsModal(this, onReady); this.speechSettings.open(); }
@@ -88,6 +97,13 @@ export default class QiaomuRssPlugin extends Plugin {
     this.registerInterval(window.setInterval(() => { void this.syncPersonalBackground(); }, 60000 + Math.floor(Math.random() * 15000)));
     this.addCommand({ id: 'manage-subscriptions', name: t('cmd.manageSubscriptions'), callback: () => this.manageSubscriptions() });
     this.registerView(VIEW_TYPE, leaf => new ReaderView(leaf, this));
+    this.registerView(OUTLINE_VIEW_TYPE, leaf => new OutlineView(leaf, this));
+    this.registerEvent(this.app.workspace.on('layout-change', () => this.refreshOutlineButtons()));
+    this.addCommand({ id: 'toggle-article-outline', name: t('outline.title'), callback: () => {
+      const recent = this.app.workspace.getMostRecentLeaf()?.view;
+      const reader = recent instanceof ReaderView ? recent : this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view;
+      if (reader instanceof ReaderView) void this.toggleArticleOutline(reader);
+    } });
     for (const [id, name, run] of [
       ['read-aloud', t('speech.read'), (view: ReaderView) => this.speech.start(view)],
       ['read-from-start', t('speech.fromStart'), (view: ReaderView) => this.speech.start(view, undefined, true)],
@@ -103,6 +119,7 @@ export default class QiaomuRssPlugin extends Plugin {
     this.addCommand({ id: 'source-health', name: t('cmd.sourceHealth'), callback: () => this.openSourceHealth() });
     this.registerInterval(window.setInterval(() => { void this.checkCollectionJobs(); }, 15000));
     void this.checkCollectionJobs();
+    this.updateNotes = new UpdateNotes(this, UPDATE_ENTRIES, updateLocale);
     this.addSettingTab(new RssSettings(this.app, this));
     this.registerEvent(this.app.vault.on('rename', (file, oldPath) => {
       if (renameArticleNotes(this.state.articleNotes, oldPath, file.path)) void this.persist();
@@ -148,25 +165,26 @@ export default class QiaomuRssPlugin extends Plugin {
       const url = new URL(repairArticleLinks(href));
       if (url.searchParams.get('vault') !== this.app.vault.getName()) return;
       event.preventDefault(); event.stopImmediatePropagation();
-      void this.openSavedArticle(url.searchParams.get('article') || '', url.searchParams.get('mode') || 'original')
+      void this.openSavedArticle(url.searchParams.get('article') || '', url.searchParams.get('mode') || 'original', url.searchParams.get('section') || '', url.searchParams.get('quote') || '')
         .catch(() => new Notice(t('notice.localCopyMissing')));
     }, { capture: true });
     registerLinks(document);
     this.registerEvent(this.app.workspace.on('window-open', (_window, win) => registerLinks(win.document)));
     this.registerObsidianProtocolHandler('qiaomu-ai-rss', params => {
-      void this.openSavedArticle(params.article || '', params.mode || 'original').catch(() => new Notice(t('notice.localCopyMissingShort')));
+      void this.openSavedArticle(params.article || '', params.mode || 'original', params.section || '', params.quote || '').catch(() => new Notice(t('notice.localCopyMissingShort')));
     });
   }
-  onunload() { this.speechSettings?.close(); this.speech?.dispose(); this.apiClient?.dispose(); this.images?.dispose(); this.subscriptions?.dispose(); this.collectionStopped = true; this.labSettings?.close(); this.center?.close(); this.fonts.dispose(); }
+  onunload() { this.moveArticleModal?.close(); this.deletedArticlesModal?.close(); this.deletionNotice?.hide(); this.speechSettings?.close(); this.speech?.dispose(); this.apiClient?.dispose(); this.images?.dispose(); this.subscriptions?.dispose(); this.collectionStopped = true; this.labSettings?.close(); this.center?.close(); this.fonts.dispose(); }
   api(): RssApi {
     const base = this.state.settings.baseUrl;
     if (this.apiClient && this.apiBase === base) return this.apiClient;
     this.apiClient?.dispose();
     this.apiBase = base;
-    this.apiClient = new RssApi(base, async url => {
+    this.apiClient = new RssApi(base, async (url, options) => {
       const headers: Record<string, string> = { Accept: 'application/json' };
       if (new URL(url).pathname.endsWith('/entries')) headers['X-Rss-List'] = 'reader-v1';
-      const response = await requestUrl({ url, method: 'GET', headers, throw: false });
+      if (options) headers['Content-Type'] = 'application/json';
+      const response = await requestUrl({ url, method: options?.method || 'GET', body: options?.body, headers, throw: false });
       return { status: response.status, text: response.text, headers: response.headers };
     });
     return this.apiClient;
@@ -212,6 +230,62 @@ export default class QiaomuRssPlugin extends Plugin {
     if (syncCollectionTitles(this.state.collectionJobs, page.jobs, baseUrl)) await this.persist();
     return page;
   }
+  private localDeletionEdits: Promise<void> = Promise.resolve();
+  private deletionIndex?: { records: LocalDeletion[]; baseUrl: string; hidden: (entry: Entry) => boolean };
+  private deletedArticlesModal?: DeletedArticlesModal;
+  private deletionNotice?: Notice;
+  localArticleDeleted(entry: Entry) {
+    const { localDeletedEntries: records, settings: { baseUrl } } = this.state;
+    if (this.deletionIndex?.records !== records || this.deletionIndex.baseUrl !== baseUrl) this.deletionIndex = { records, baseUrl, hidden: localDeletionMatcher(this.state) };
+    return this.deletionIndex.hidden(entry);
+  }
+  articleHidden(entry: Entry) { return this.articleDeleted(entry) || this.localArticleDeleted(entry); }
+  private editLocalDeletions(change: () => LocalDeletion[], restoredRecords: LocalDeletion[] = []) {
+    const run = this.localDeletionEdits.catch(() => undefined).then(async () => {
+      const state = this.state, previous = state.localDeletedEntries;
+      const restored = restoredRecords.filter(record => record.scope.startsWith('local:') || record.scope === state.settings.baseUrl).map(record => record.entry);
+      const entriesBefore = state.entries, feedsBefore = state.subscriptions.map(feed => ({ feed, entries: feed.entries }));
+      state.localDeletedEntries = change();
+      for (const entry of restored) {
+        if (entry.origin === 'local') {
+          const feed = state.subscriptions.find(feed => feed.id === entry.sourceId);
+          if (feed && !feed.entries.some(item => item.id === entry.id)) feed.entries = [...feed.entries, entry];
+        } else if (!state.entries.some(item => item.id === entry.id)) state.entries = [...state.entries, entry];
+      }
+      const entriesAfter = state.entries, feedsAfter = new Map(state.subscriptions.map(feed => [feed, feed.entries]));
+      try { await this.persist(); }
+      catch (error) {
+        state.localDeletedEntries = previous;
+        if (state.entries === entriesAfter) state.entries = entriesBefore;
+        for (const { feed, entries } of feedsBefore) if (feed.entries === feedsAfter.get(feed)) feed.entries = entries;
+        throw error;
+      }
+      if (state !== this.state || this.collectionStopped) return;
+      for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (leaf.view instanceof ReaderView) leaf.view.refreshLocalDeletions(restored);
+      this.deletedArticlesModal?.refresh();
+    });
+    this.localDeletionEdits = run;
+    return run;
+  }
+  async deleteArticleLocally(entry: Entry) {
+    const record = localDeletion(this.state, entry);
+    if (!record || this.localArticleDeleted(entry)) return;
+    await this.editLocalDeletions(() => this.localArticleDeleted(entry) ? this.state.localDeletedEntries : [...this.state.localDeletedEntries, record]);
+    if (this.collectionStopped) return;
+    this.deletionNotice?.hide();
+    const message = createFragment();
+    message.createSpan({ text: t('localDelete.done') + ' ' });
+    const undo = message.createEl('button', { text: t('localDelete.undo') });
+    const notice = this.deletionNotice = new Notice(message, 8000);
+    undo.onclick = () => { undo.disabled = true; void this.restoreLocalArticles([record]).then(() => notice.hide()).catch(() => { undo.disabled = false; new Notice(t('localDelete.failed')); }); };
+  }
+  restoreLocalArticles(records: LocalDeletion[]) {
+    const keys = new Set(records.flatMap(record => record.keys));
+    return this.editLocalDeletions(() => this.state.localDeletedEntries.filter(record => !record.keys.some(key => keys.has(key))), records);
+  }
+  openDeletedArticles() {
+    this.deletedArticlesModal?.close(); this.deletedArticlesModal = new DeletedArticlesModal(this); this.deletedArticlesModal.open();
+  }
   collectionLocalItems(): CollectionItem[] { return this.state.collectionJobs.filter(job => job.baseUrl === this.state.settings.baseUrl && (!job.entryId || !(this.state.deletedEntries[job.baseUrl] || []).includes(job.entryId))).map(job => ({ ...job })); }
   articleDeleted(entry: Entry) { return remoteEntry(entry) && (this.state.deletedEntries[this.state.settings.baseUrl] || []).includes(entry.id); }
   private async applyArticleDeletions(ids: string[], baseUrl: string) {
@@ -233,6 +307,41 @@ export default class QiaomuRssPlugin extends Plugin {
     if (state === this.state && baseUrl === this.state.settings.baseUrl && deleted.length) await this.applyArticleDeletions(deleted, baseUrl);
   }
   canDeleteArticle(entry: Entry) { return this.collectionAdminAvailable() && remoteEntry(entry) && !this.articleDeleted(entry); }
+  async articleMoveChannels() {
+    if (!this.collectionAdminAvailable()) throw new Error(t('lab.adminDenied'));
+    return (await this.collectionClient().adminChannels(this.adminSession!.token)).sources;
+  }
+  private moveArticleModal?: MoveArticleModal;
+  openMoveArticle(entry: Entry) {
+    if (!this.canDeleteArticle(entry)) return;
+    this.moveArticleModal?.close(); this.moveArticleModal = new MoveArticleModal(this.app, this, entry); this.moveArticleModal.open();
+  }
+  async moveArticleToGroup(entry: Entry, groupId: string, baseUrl: string) {
+    if (baseUrl !== this.state.settings.baseUrl || !this.canDeleteArticle(entry)) throw new Error(t('lab.adminDenied'));
+    const state = this.state, { bundle } = await this.api().article(entry.id);
+    if (this.collectionStopped || state !== this.state || baseUrl !== state.settings.baseUrl) throw new Error(t('moderation.moveFailed'));
+    await this.editLibrary(() => { placePersonalArticle(state, bundle, groupId, baseUrl); this.markBodiesDirty(); });
+    return state.subscriptionGroups.find(group => group.id === groupId)?.name || t('common.ungrouped');
+  }
+  async moveArticle(entry: Entry, sourceId: string, baseUrl: string) {
+    if (baseUrl !== this.state.settings.baseUrl || !this.canDeleteArticle(entry)) throw new Error(t('lab.adminDenied'));
+    const state = this.state;
+    const result = await this.collectionClient(baseUrl).moveArticle(this.adminSession!.token, entry.id, sourceId);
+    if (this.collectionStopped || state !== this.state || baseUrl !== this.state.settings.baseUrl) return result.sourceName;
+    const patch = (item: Entry) => { if (remoteEntry(item) && item.id === result.entryId) Object.assign(item, { sourceId: result.sourceId, sourceName: result.sourceName }); };
+    const personal = state.personalArticles[personalArticleKey(baseUrl, result.entryId)]; if (personal) patch(personal.bundle.entry);
+    this.state.entries.forEach(patch);
+    for (const bundles of [this.state.cache, this.state.favorites, this.state.savedArticles]) for (const bundle of Object.values(bundles)) patch(bundle.entry);
+    // Invalidate cached channel membership while retaining article bodies and reading state.
+    for (const [key, channel] of Object.entries(this.state.channelStates)) {
+      if (!key.startsWith(JSON.stringify([baseUrl]).slice(0, -1) + ',')) continue;
+      channel.entries = channel.entries.filter(item => item.id !== result.entryId);
+      if (channel.bundle) patch(channel.bundle.entry);
+    }
+    this.markBodiesDirty(); await this.persist();
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (leaf.view instanceof ReaderView) leaf.view.refreshMovedArticle(result.entryId, result.sourceId, result.sourceName);
+    return result.sourceName;
+  }
   confirmDeleteArticle(entry: Entry) {
     if (!this.canDeleteArticle(entry)) return;
     const baseUrl = this.state.settings.baseUrl, modal = new Modal(this.app);
@@ -321,26 +430,64 @@ export default class QiaomuRssPlugin extends Plugin {
       await this.app.workspace.revealLeaf(leaf);
     } catch { new Notice(t('notice.cannotOpenReader')); }
   }
+  outlineOpen(reader: ReaderView) {
+    return this.app.workspace.getLeavesOfType(OUTLINE_VIEW_TYPE).some(leaf => leaf.view.containerEl.ownerDocument === reader.contentEl.ownerDocument && leaf.view.containerEl.isShown());
+  }
+  refreshOutlineButtons() {
+    for (const leaf of this.app.workspace.getLeavesOfType(VIEW_TYPE)) if (leaf.view instanceof ReaderView) leaf.view.refreshOutlineButton();
+  }
+  refreshArticleOutline(reader: ReaderView) {
+    for (const leaf of this.app.workspace.getLeavesOfType(OUTLINE_VIEW_TYPE)) {
+      if (leaf.view instanceof OutlineView && leaf.view.reader === reader) leaf.view.refresh();
+    }
+  }
+  releaseArticleOutline(reader: ReaderView) {
+    for (const leaf of this.app.workspace.getLeavesOfType(OUTLINE_VIEW_TYPE)) {
+      if (leaf.view instanceof OutlineView && leaf.view.reader === reader) leaf.view.setReader(null);
+    }
+  }
+  async toggleArticleOutline(reader: ReaderView) {
+    const opened = this.app.workspace.getLeavesOfType(OUTLINE_VIEW_TYPE).find(leaf => leaf.view.containerEl.ownerDocument === reader.contentEl.ownerDocument);
+    if (opened) {
+      if (opened.view.containerEl.isShown()) opened.detach();
+      else { if (opened.view instanceof OutlineView) opened.view.setReader(reader); await this.app.workspace.revealLeaf(opened); }
+      this.refreshOutlineButtons(); return;
+    }
+    const leaf = this.app.workspace.getRightLeaf(false);
+    if (!leaf) return;
+    await leaf.setViewState({ type: OUTLINE_VIEW_TYPE, active: true });
+    await leaf.loadIfDeferred();
+    if (leaf.view instanceof OutlineView) leaf.view.setReader(reader);
+    await this.app.workspace.revealLeaf(leaf);
+    this.refreshOutlineButtons();
+  }
   pickCuratedSources() { new CuratedSourcePicker(this).open(); }
   async saveCuratedSources(ids: string[] | null, sources = this.state.sources) {
-    const previous = { ids: this.state.settings.pickedSourceIds, sources: this.state.sources, entries: this.state.entries,
+    const previous = { ids: this.state.settings.pickedSourceIds, known: this.state.settings.knownSourceIds, sources: this.state.sources, entries: this.state.entries,
       channels: structuredClone(this.state.channelStates), last: this.state.settings.lastSource };
     this.state.settings.pickedSourceIds = ids === null ? null : [...new Set(ids)];
+    // Everything in the catalog the reader just reviewed counts as seen, so an unticked source stays unticked.
+    this.state.settings.knownSourceIds = ids === null ? null : defaultCuratedIds(sources);
     this.state.sources = sources;
     const last = this.state.settings.lastSource;
     if (ids !== null && sources.some(source => source.id === last) && !ids.includes(last) && !this.state.settings.followedPodcasts.includes(last)) this.state.settings.lastSource = '';
     try { await this.persist(); }
     catch (error) {
-      this.state.settings.pickedSourceIds = previous.ids; this.state.sources = previous.sources;
+      this.state.settings.pickedSourceIds = previous.ids; this.state.settings.knownSourceIds = previous.known; this.state.sources = previous.sources;
       this.state.entries = previous.entries; this.state.channelStates = previous.channels; this.state.settings.lastSource = previous.last;
       throw error;
     }
     this.resetViews();
   }
-  persist(): Promise<void> {
-    applyCuratedPicks(this.state);
-    if (this.state.deletedEntries[this.state.settings.baseUrl]?.length) applyDeletedEntries(this.state, [], this.state.settings.baseUrl);
-    return this.saves.request();
+  persist(rollback?: () => void): Promise<void> {
+    try {
+      applyCuratedPicks(this.state);
+      if (this.state.deletedEntries[this.state.settings.baseUrl]?.length) applyDeletedEntries(this.state, [], this.state.settings.baseUrl);
+      return this.saves.request(rollback);
+    } catch (error) {
+      rollback?.();
+      throw error;
+    }
   }
   private personalSyncRunning = false;
   private async syncPersonalBackground() {
@@ -379,11 +526,11 @@ export default class QiaomuRssPlugin extends Plugin {
     const revision = this.cacheRevision, dirty = revision !== this.savedCacheRevision;
     const { slim, cache } = splitContentCache(this.state, dirty);
     if (dirty) {
-      const entries = [...this.state.entries, ...this.state.subscriptions.flatMap(feed => feed.entries),
+      const entries = [...this.state.entries, ...this.state.subscriptions.flatMap(feed => feed.entries), ...Object.values(this.state.personalArticles).map(item => item.bundle.entry),
         ...Object.values(this.state.channelStates).flatMap(channel => [...channel.entries, ...(channel.bundle ? [channel.bundle.entry] : [])]),
         ...[this.state.cache, this.state.favorites, this.state.savedArticles].flatMap(bundles => Object.values(bundles).map(bundle => bundle.entry))];
       // Write bodies before advertising metadata, preserving offline data if a write fails.
-      const protectedIds = new Set([this.state.cache, this.state.favorites, this.state.savedArticles].flatMap(bundles => Object.values(bundles).map(bundle => bundle.entry.id)));
+      const protectedIds = new Set([...Object.values(this.state.personalArticles).map(item => item.bundle.entry.id), ...[this.state.cache, this.state.favorites, this.state.savedArticles].flatMap(bundles => Object.values(bundles).map(bundle => bundle.entry.id))]);
       const evicted = new Set(await this.bodyStore().write(cache, new Set(entries.map(entry => entry.id)), protectedIds));
       for (const feed of this.state.subscriptions) if (feed.entries.some(entry => evicted.has(entry.id))) {
         feed.entries = feed.entries.map(entry => evicted.has(entry.id) ? { ...entry, content: undefined } : entry);
@@ -442,6 +589,7 @@ export default class QiaomuRssPlugin extends Plugin {
   async clearImages(): Promise<{ files: number; bytes: number }> { return this.images.clear(); }
   remember(bundle: Bundle) {
     if (this.articleDeleted(bundle.entry)) return;
+    const personal = this.state.personalArticles[personalArticleKey(this.state.settings.baseUrl, bundle.entry.id)]; if (personal) personal.bundle = bundle;
     this.state.cache[bundle.entry.id] = bundle;
     const recent = Object.values(this.state.cache).sort((a, b) => b.fetchedAt - a.fetchedAt).slice(0, 40);
     this.state.cache = Object.fromEntries(recent.map(value => [value.entry.id, value]));
@@ -458,22 +606,32 @@ export default class QiaomuRssPlugin extends Plugin {
       }
     }
   }
-  async openSavedArticle(id: string, mode: string) {
+  private savedArticleRequest = 0;
+  async openSavedArticle(id: string, mode: string, section = '', quote = '') {
+    const request = ++this.savedArticleRequest;
     const bundle = this.state.savedArticles[id];
     if (!bundle) throw new Error('Missing saved article');
+    // Saved metadata is restored without its sharded body after a restart.
+    const entry = await this.hydrateEntry(bundle.entry).catch(() => bundle.entry);
+    if (request !== this.savedArticleRequest || this.collectionStopped) return;
     await this.openReader();
+    if (request !== this.savedArticleRequest || this.collectionStopped) return;
     const view = this.app.workspace.getLeavesOfType(VIEW_TYPE)[0]?.view;
     if (!(view instanceof ReaderView)) throw new Error('Reader unavailable');
-    view.showSavedArticle(bundle, modeSchema.catch('original').parse(mode));
+    view.showSavedArticle({ ...bundle, entry }, modeSchema.catch('original').parse(mode), section, quote);
+  }
+  private noteEditor(file: TFile): MarkdownView | undefined {
+    // A preview leaf exposes an editor object too, but saving that hidden buffer does not write the note.
+    return this.app.workspace.getLeavesOfType('markdown').map(leaf => leaf.view)
+      .find((view): view is MarkdownView => view instanceof MarkdownView && view.file === file && view.getMode() === 'source');
   }
   private cleanNoteMarkers(file: TFile) {
     this.dailyNoteWrite = this.dailyNoteWrite.catch(() => undefined).then(async () => {
       // file-open fires before the editor has finished loading its new buffer.
       await new Promise<void>(resolve => window.setTimeout(resolve, 0));
       if (this.app.vault.getAbstractFileByPath(file.path) !== file) return;
-      const view = this.app.workspace.getLeavesOfType('markdown').map(leaf => leaf.view)
-        .find(view => view instanceof MarkdownView && view.file === file);
-      if (view instanceof MarkdownView) {
+      const view = this.noteEditor(file);
+      if (view) {
         const content = view.editor.getValue();
         const matches = [...content.matchAll(/^[ \t]*<!-- qrs-article:[^\r\n]*?-->[ \t]*(?:\r?\n)?/gm)];
         for (const match of matches.reverse()) view.editor.replaceRange('', view.editor.offsetToPos(match.index), view.editor.offsetToPos(match.index + match[0].length));
@@ -488,7 +646,7 @@ export default class QiaomuRssPlugin extends Plugin {
     const file = this.app.workspace.getActiveViewOfType(MarkdownView)?.file ?? this.lastNote;
     return file && this.app.vault.getAbstractFileByPath(file.path) === file ? file : null;
   }
-  async appendToDailyNote(entry: Entry, excerpt = '', mode: Mode = 'original', target?: TFile): Promise<{ file: TFile; added: boolean }> {
+  async appendToDailyNote(entry: Entry, excerpt = '', mode: Mode = 'original', target?: TFile, section = '', quote?: TextQuoteSelector, textFragment?: string): Promise<{ file: TFile; added: boolean }> {
     const now = captureMoment();
     let result!: { file: TFile; added: boolean };
     const write = async () => {
@@ -497,7 +655,7 @@ export default class QiaomuRssPlugin extends Plugin {
       const bundle = this.state.cache[entry.id] || this.state.favorites[entry.id] || { entry, rewrite: entry.rewrite || null, translation: null, fetchedAt: Date.now() };
       this.state.savedArticles[id] = bundle;
       await this.persist();
-      const options = { vault: this.app.vault.getName(), article: id, mode, excerpt };
+      const options = { vault: this.app.vault.getName(), article: id, mode, excerpt, section, quote, textFragment, template: excerpt ? this.state.settings.excerptTemplate : '' };
       if (target && this.app.vault.getAbstractFileByPath(target.path) !== target) throw new Error(t('error.targetNoteMissing'));
       const settings = target ? { folder: '', format: '', template: '' } : await readDailyNoteSettings(this.app.vault);
       const path = target?.path ?? dailyNotePath(settings, now);
@@ -520,9 +678,8 @@ export default class QiaomuRssPlugin extends Plugin {
       }
       if (!(existing instanceof TFile)) throw new Error(t('error.cannotCreateDailyNote'));
       if (!added) {
-        const view = this.app.workspace.getLeavesOfType('markdown').map(leaf => leaf.view)
-          .find(view => view instanceof MarkdownView && view.file === existing);
-        if (view instanceof MarkdownView) {
+        const view = this.noteEditor(existing);
+        if (view) {
           // Read the editor buffer so a pending autosave cannot erase a user's draft.
           const content = view.editor.getValue();
           const next = appendDailyNoteLink(content, entry, options); added = next.added;
@@ -545,10 +702,10 @@ export default class QiaomuRssPlugin extends Plugin {
     await this.dailyNoteWrite;
     return result;
   }
-  async noteArticle(entry: Entry, excerpt = '', mode: Mode = 'original'): Promise<{ file: TFile; added: boolean }> {
+  async noteArticle(entry: Entry, excerpt = '', mode: Mode = 'original', section = '', quote?: TextQuoteSelector, textFragment?: string): Promise<{ file: TFile; added: boolean }> {
     const reader = this.app.workspace.getLeavesOfType(VIEW_TYPE).find(leaf => leaf === this.app.workspace.getMostRecentLeaf())
       ?? this.app.workspace.getLeavesOfType(VIEW_TYPE)[0];
-    const result = await this.appendToDailyNote(entry, excerpt, mode);
+    const result = await this.appendToDailyNote(entry, excerpt, mode, undefined, section, quote, textFragment);
     let leaf = this.app.workspace.getLeavesOfType('markdown').find(candidate => candidate.view instanceof MarkdownView && candidate.view.file?.path === result.file.path
       && (!reader || (candidate.parent !== reader.parent && candidate.getRoot() === reader.getRoot())));
     if (!leaf) leaf = reader ? this.app.workspace.createLeafBySplit(reader, 'vertical') : this.app.workspace.getLeaf('split', 'vertical');
@@ -568,7 +725,7 @@ export default class QiaomuRssPlugin extends Plugin {
     this.libraryEdits = operation; return operation;
   }
   private async applyLibraryEdit(edit: () => void) {
-    const snapshot = structuredClone({ subscriptionGroups: this.state.subscriptionGroups, sourceMeta: this.state.sourceMeta, collapsedGroups: this.state.collapsedGroups, subscriptions: this.state.subscriptions, settings: this.state.settings });
+    const snapshot = structuredClone({ subscriptionGroups: this.state.subscriptionGroups, sourceMeta: this.state.sourceMeta, personalArticles: this.state.personalArticles, collapsedGroups: this.state.collapsedGroups, subscriptions: this.state.subscriptions, settings: this.state.settings });
     try { edit(); migrateLibrary(this.state); await this.persist(); }
     catch (e) { Object.assign(this.state, snapshot); throw e; }
     this.refreshPersonalViews(); this.refreshDiscovery();
@@ -686,6 +843,18 @@ class RssSettings extends PluginSettingTab {
       setting.addText(text => { text.setValue(settings[key]); text.inputEl.addEventListener('change', () => { void save(text.getValue()).then(() => text.setValue(settings[key])); }); });
       setting.addButton(button => button.setButtonText(t('settings.choose')).onClick(() => new VaultFolderPicker(this.app, folder => { if (key === 'articleFolder' || folder.path !== '/') void save(folder.path).then(() => this.update()); else new Notice(t('notice.pickVaultFolder')); }).open()));
     } });
+    // Excerpt template: a multiline field saved when it loses focus, like the folder fields.
+    const templateSetting: SettingDefinitionItem = { name: t('settings.excerptTemplate.name'), desc: t('settings.excerptTemplate.desc'), render: setting => {
+      setting.settingEl.addClass('qrs-settings-template');
+      setting.addTextArea(area => {
+        area.setValue(settings.excerptTemplate).setPlaceholder(DEFAULT_EXCERPT_TEMPLATE);
+        area.inputEl.rows = 4;
+        area.inputEl.addEventListener('change', () => { settings.excerptTemplate = area.getValue().slice(0, 4000); void this.plugin.persist(); });
+      });
+      setting.addButton(button => button.setButtonText(t('settings.excerptTemplate.reset')).onClick(async () => {
+        settings.excerptTemplate = DEFAULT_EXCERPT_TEMPLATE; await this.plugin.persist(); this.update();
+      }));
+    } };
     const definitions: SettingDefinitionItem[] = [
       { type: 'group', heading: t('settings.groupReading'), items: [
         { name: t('settings.selectionPopup.name'), desc: t('settings.selectionPopup.desc'), render: setting => {
@@ -769,12 +938,14 @@ class RssSettings extends PluginSettingTab {
       reading: [reading, { name: t('speech.title'), desc: t('speech.description'), aliases: ['TTS', 'read aloud', '朗读'], render: setting => { setting.addButton(button => button.setButtonText(t('speech.title')).onClick(() => this.plugin.openSpeechSettings())); } }, definitions[4], definitions[5]],
       sources: [{ name: t('pick.title'), desc: t('pick.description'), render: setting => {
         setting.addButton(button => button.setButtonText(t('pick.open')).onClick(() => { (this.app as App & { setting: { close(): void } }).setting.close(); this.plugin.pickCuratedSources(); }));
-      } }, definitions[2], definitions[1]],
-      excerpt: [definitions[3], excerpt, definitions[7]],
+      } }, definitions[2], definitions[1], { name: t('localDelete.title'), desc: t('localDelete.description'), render: setting => {
+        setting.addButton(button => button.setButtonText(t('localDelete.manage')).onClick(() => this.plugin.openDeletedArticles()));
+      } }],
+      excerpt: [definitions[3], excerpt, templateSetting, definitions[7]],
       lab: [{ name: t('lab.collection'), desc: t('lab.entryDescription'), render: setting => {
         setting.addButton(button => button.setButtonText(t('lab.manage')).onClick(() => this.plugin.openCollectionSettings()));
       } }],
-      about: [definitions[6], {
+      about: [definitions[6], { name: this.plugin.updateNotes.text('title'), render: setting => { this.plugin.updateNotes.addButton(setting.controlEl); } }, {
         // Storage panel: sizes are computed when the tab opens, never serialized into definitions.
         name: t('settings.storage.name'), desc: t('settings.storage.calculating'), render: setting => {
           void this.plugin.storageStats().then(stats => {

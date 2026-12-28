@@ -6,7 +6,7 @@ import { ReadBudget } from './read-budget';
 import { recoverRead, type ReadDiagnostic } from './read-request';
 const remoteEntrySchema = entrySchema.transform(entry => ({ ...entry, origin: 'qiaomu' as const, markdown: undefined, markdownPath: undefined }));
 export interface HttpResponse { status: number; text: string; headers?: Record<string, string> }
-export type Transport = (url: string) => Promise<HttpResponse>;
+export type Transport = (url: string, options?: { method: 'POST'; body: string }) => Promise<HttpResponse>;
 class ApiStatusError extends Error {
   constructor(readonly status: number) { super(t('error.serviceUnavailable', { status })); }
 }
@@ -84,6 +84,16 @@ export class RssApi {
     this.catalog = { expires: Date.now() + 60_000, sources: result.sources };
     return { sources: z.array(sourceSchema).parse(result.sources) };
   }
+  async refreshTitles(ids: string[], start = false) {
+    const selected = [...new Set(ids)].slice(0, 40);
+    const schema = z.object({ titles: z.array(z.object({ id: z.string(), title: z.string(), titleZh: z.string().nullable() })), pending: z.boolean() });
+    if (!start) return this.get('/api/title-translations?ids=' + encodeURIComponent(selected.join(',')), schema);
+    // AI generation always goes to the configured primary; never retry a POST
+    // through the read-only recovery routes.
+    const response = await this.budget.run(2, Date.now() + 20_000, () => this.transport(this.base + '/api/title-translations', { method: 'POST', body: JSON.stringify({ ids: selected }) }));
+    if (response.status < 200 || response.status >= 300) throw new ApiStatusError(response.status);
+    return schema.parse(JSON.parse(response.text));
+  }
   deletedEntries(ids: string[]) { return this.get('/api/lab/entries/deleted?ids=' + encodeURIComponent(ids.join(',')), z.object({ deletedIds: z.array(z.string()) })); }
   entries(source = '', cursor = '', limit = source ? 40 : 100) {
     const query = new URLSearchParams({ limit: String(limit) });
@@ -149,7 +159,7 @@ export class RssApi {
     const notify = () => { if (readable) onContent?.({ ...readable, rewrite: earlyRewrite ?? readable.rewrite, translation: earlyTranslation }); };
     // Optional versions must not delay a readable original or a primary error.
     // Attach rejection handlers immediately, even if detail fails first.
-    const detailRequest = this.get(path, z.object({ entry: remoteEntrySchema }));
+    const detailRequest = this.get(path, z.object({ entry: remoteEntrySchema, rewrite: rewriteSchema.nullish() }));
     const versions = Promise.allSettled([
       this.get(`${path}/rewrite`, z.object({ rewrite: rewriteSchema.nullable() })).then(result => { earlyRewrite = result.rewrite; notify(); return result; }),
       this.get(`${path}/translation`, z.object({ translation: translationSchema.nullable() })).then(result => { earlyTranslation = result.translation; notify(); return result; }),
@@ -157,7 +167,7 @@ export class RssApi {
     const detail = await detailRequest;
     const entry = detail.entry;
     const needsTranscript = entry.sourceId === 'allin' || entry.sourceId === 'joerogan' || entry.sourceId.startsWith('podscribe-');
-    if (!needsTranscript) { readable = bundleSchema.parse({ entry, rewrite: entry.rewrite ?? null, translation: null, fetchedAt: Date.now() }); notify(); }
+    if (!needsTranscript) { readable = bundleSchema.parse({ entry, rewrite: detail.rewrite ?? entry.rewrite ?? null, translation: null, fetchedAt: Date.now() }); notify(); }
     const [rewrite, translation] = await versions;
     const warnings: string[] = [];
     if (rewrite.status === 'rejected') warnings.push(t('warning.rewriteUnavailable'));
@@ -182,7 +192,7 @@ export class RssApi {
       warnings.push(t('warning.shownotesOnly'));
     }
     const bundle = bundleSchema.parse({ entry,
-      rewrite: (rewrite.status === 'fulfilled' ? rewrite.value.rewrite : null) ?? entry.rewrite ?? null,
+      rewrite: (rewrite.status === 'fulfilled' ? rewrite.value.rewrite : null) ?? detail.rewrite ?? entry.rewrite ?? null,
       translation: translation.status === 'fulfilled' ? translation.value.translation : null, fetchedAt: Date.now() });
     return { bundle, warnings };
   }

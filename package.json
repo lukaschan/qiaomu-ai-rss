@@ -1,32 +1,34 @@
 {
   "name": "qiaomu-ai-rss",
-  "version": "0.30.0",
+  "version": "0.32.14",
   "description": "Read Qiaomu and personal RSS feeds, then add article links to your Daily Note.",
   "license": "GPL-3.0-only",
   "private": true,
   "scripts": {
     "dev": "node esbuild.config.mjs --watch",
-    "build": "tsc --noEmit && node esbuild.config.mjs",
+    "build": "node scripts/test-update-notes.mjs && tsc --noEmit && node esbuild.config.mjs",
     "typecheck": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vitest run && node --test server/*.check.cjs && node --test scripts/i18n-bundle.check.mjs",
     "check": "npm run lint && npm run test && npm run build",
-    "test:live": "node scripts/live-api.mjs"
+    "test:live": "node scripts/live-api.mjs",
+    "test:update-notes": "node scripts/test-update-notes.mjs"
   },
   "dependencies": {
     "@qiaomu/speech": "github:joeseesun/qiaomu-audio#e5999123f147d1590dd963e38cefe212d6c4f731",
-    "dompurify": "^3.4.16",
+    "dompurify": "^3.4.17",
     "lz-string": "1.5.0",
     "marked": "^18.0.11",
     "turndown": "^7.2.4",
     "turndown-plugin-gfm": "^1.0.2",
-    "zod": "^4.5.4"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@codemirror/state": "6.5.0",
     "@codemirror/view": "6.38.6",
     "@types/node": "^26.4.1",
     "@types/turndown": "^5.0.6",
+    "cheerio": "^1.2.0",
     "esbuild": "^0.28.2",
     "eslint": "^9.39.5",
     "eslint-plugin-obsidianmd": "^0.4.2",

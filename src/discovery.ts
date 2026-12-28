@@ -81,8 +81,26 @@ export function featuredXiaoyuzhouPodcasts(sources: Source[]): Source[] {
   const available = new Map(xiaoyuzhouPodcasts(sources).map(source => [source.id, source]));
   return featuredXiaoyuzhouIds.map(id => available.get(id)).filter((source): source is Source => !!source);
 }
+// Qiaomu's own podcast sites publish full Chinese close-reading articles (with the
+// official audio) as RSS; Reader registers them as podcast sources with ids ending in "-zh"
+// and a *.qiaomu.ai site URL. Any such source is featured automatically, so a new site only
+// needs to be added in Reader, not here. This list only fixes the order of the first few.
+const qiaomuZhPodcastOrder = ['lex-zh', 'allin-zh', 'nopriors-zh', 'cogrev-zh', 'trainingdata-zh', 'unsupervised-zh'];
+export function isQiaomuZhPodcast(source: Source): boolean {
+  if (source.category !== 'podcast' || !source.id.endsWith('-zh')) return false;
+  try { return new URL(source.siteUrl || '').hostname.toLowerCase().endsWith('.qiaomu.ai'); } catch { return false; }
+}
+/** Podcasts shown as Qiaomu channels and mixed into the default feed: Qiaomu close readings first, then Xiaoyuzhou picks. */
+export function featuredPodcasts(sources: Source[]): Source[] {
+  const rank = (id: string) => { const i = qiaomuZhPodcastOrder.indexOf(id); return i < 0 ? qiaomuZhPodcastOrder.length : i; };
+  const zh = sources.filter(source => source.enabled !== false && isQiaomuZhPodcast(source))
+    .map((source, i) => ({ source, i })).sort((a, b) => rank(a.source.id) - rank(b.source.id) || a.i - b.i).map(x => x.source);
+  // A show with its own close-reading site ("<id>-zh") is listed once, as the close reading.
+  const covered = new Set(zh.map(source => source.id.slice(0, -3)));
+  return [...zh, ...featuredXiaoyuzhouPodcasts(sources).filter(source => !covered.has(source.id))];
+}
 export function readerChannelSources(sources: Source[]): Source[] {
-  const featuredIds = new Set(featuredXiaoyuzhouPodcasts(sources).map(source => source.id));
+  const featuredIds = new Set(featuredPodcasts(sources).map(source => source.id));
   return sources.filter(source => source.enabled !== false && !hiddenQiaomuChannelIds.has(source.id) && source.category !== 'community' &&
     (!source.id.startsWith('wechat-') || featuredWechatChannelIds.has(source.id)) &&
     (source.category !== 'podcast' || featuredIds.has(source.id)));
